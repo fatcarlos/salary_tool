@@ -1,75 +1,1136 @@
-import os
+import hashlib
+import hmac
 import json
+import math
+import os
+import re
+import secrets
+import stat
+import tempfile
+import threading
+import time
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from io import BytesIO
-from flask import Flask, render_template_string, request, redirect, url_for, session, send_file
-import pandas as pd
+from urllib.parse import urlsplit
 
-app = Flask(__name__)
-app.secret_key = os.urandom(24)
+from flask import Flask, Response, g, redirect, render_template_string, request, send_file, session, url_for
+from markupsafe import escape
+from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-app.config['SESSION_COOKIE_NAME'] = 'cmhk_session'
-app.config['SESSION_COOKIE_SAMESITE'] = 'None'
-app.config['SESSION_COOKIE_SECURE'] = True
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(BASE_DIR, "salary_cmhk.json")
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+JSON_DIR = os.path.join(BASE_DIR, "json")
+WORK_ID = os.path.splitext(os.path.basename(os.path.abspath(__file__)))[0]
+WORK_TITLE = "散工"
+_CALENDAR_STATE_FILE = os.path.join(
+    JSON_DIR, f".{WORK_ID}_calendar_feed_state.json")
+
+app = Flask(__name__)
+app.secret_key = os.urandom(32)
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024
+app.config['MAX_FORM_MEMORY_SIZE'] = 64 * 1024
+app.config['MAX_FORM_PARTS'] = 100
+app.config['SESSION_COOKIE_NAME'] = f"{WORK_ID}_session"
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = True
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+
+# Only trust forwarded headers when the deployment explicitly says a
+# trusted reverse proxy is in front of this app.
+if os.environ.get('SALARY_TRUST_PROXY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1)
+
+DATA_FILE = os.path.join(JSON_DIR, f"{WORK_ID}.json")
+DATA_BACKUP_FILE = DATA_FILE + ".bak"
+DATA_CORRUPT_FILE = DATA_FILE + ".corrupt"
+CONFIG_FILE = os.path.join(JSON_DIR, "config.json")
+PAID_REPORT_DIR = os.path.join(BASE_DIR, "export")
+
+# Generic interface for the portal coordinator: everything job-specific
+# the portal needs is supplied at runtime, not hard-coded here.
+PORTAL_APP = {
+    "prefix_rewrite": False,
+    "pane_frameless": False,
+    "app_attr": "app",
+    "set_data_file_attr": "set_data_file",
+    "configure_attr": "configure_work",
+    "set_work_title_attr": "set_work_title",
+    "public_paths": ("/calendar.ics", "/cyberpunk2077.jpg"),
+}
+
+def set_work_title(title):
+    global WORK_TITLE
+    cleaned = " ".join(str(title or "").split()).strip()
+    WORK_TITLE = cleaned[:40].rstrip() if cleaned else "散工"
+
+def configure_work(work_id, title=None):
+    """Portal coordinator hook: set this job's id and display title."""
+    global WORK_ID, _CALENDAR_STATE_FILE
+    candidate = str(work_id or "").strip()
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate):
+        WORK_ID = candidate
+    set_work_title(title)
+    try:
+        app.config['SESSION_COOKIE_NAME'] = f"{WORK_ID}_session"
+    except Exception:
+        pass
+    _CALENDAR_STATE_FILE = os.path.join(
+        JSON_DIR, f".{WORK_ID}_calendar_feed_state.json")
+    return WORK_ID, WORK_TITLE
+
+def set_data_file(path):
+    """Portal coordinator hook: point data + derived files at path."""
+    global DATA_FILE, DATA_BACKUP_FILE, DATA_CORRUPT_FILE, DATA_LOCK_FILE
+    DATA_FILE = path
+    DATA_BACKUP_FILE = path + ".bak"
+    DATA_CORRUPT_FILE = path + ".corrupt"
+    DATA_LOCK_FILE = path + ".lock"
+
+def _ensure_private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+_ensure_private_dir(JSON_DIR)
 
 DEFAULT_HOURS = 8
 DEFAULT_RATE = 125
+CSRF_COOKIE = "csrf_token"
+_CSRF_RE = re.compile(r'^[A-Za-z0-9_-]{32,128}$')
+_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_DECIMAL_RE = re.compile(r'^\+?(?:\d+(?:\.\d*)?|\.\d+)$')
+_DATA_LOCK = threading.RLock()
+_data_thread_lock = _DATA_LOCK
+_data_lock_state = threading.local()
+DATA_LOCK_FILE = DATA_FILE + ".lock"
+
+@contextmanager
+def _data_lock():
+    # Reentrant thread lock + cross-process flock, so
+    # concurrent processes cannot interleave a read-modify-write.
+    with _data_thread_lock:
+        depth = getattr(_data_lock_state, "depth", 0)
+        if depth:
+            _data_lock_state.depth = depth + 1
+            try:
+                yield
+            finally:
+                _data_lock_state.depth = depth
+            return
+        _ensure_private_dir(JSON_DIR)
+        fd = os.open(DATA_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                os.chmod(DATA_LOCK_FILE, 0o600)
+            except OSError:
+                pass
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            _data_lock_state.depth = 1
+            try:
+                yield
+            finally:
+                _data_lock_state.depth = 0
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+_EXPORT_LOCK = threading.Lock()
+_EXPORT_TIMES = defaultdict(deque)
+_EXPORT_GLOBAL_TIMES = deque()
 
 PORTAL_ACCESS_COOKIE = "portal_access"
 PORTAL_SECRET = os.environ.get("IFRAME_SECRET_KEY", "")
 
+def _read_config():
+    """Return (config_dict_or_None, file_present). Never raises."""
+    try:
+        with open(CONFIG_FILE, "rb") as f:
+            raw = f.read(256 * 1024 + 1)
+    except FileNotFoundError:
+        return {}, False
+    except OSError:
+        return None, True
+    if len(raw) > 256 * 1024:
+        return None, True
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, True
+    return (cfg if isinstance(cfg, dict) else None), True
+
+
+def _coerce_version(value):
+    """Version int from an int / integral float / digit string, else None.
+
+    Same coercion as the portal: it int()s auth_version, so a
+    config value stored as the string "2" must be accepted here too.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str) and re.fullmatch(r"\d{1,7}", value.strip()):
+        value = int(value.strip())
+    if not isinstance(value, int) or not 1 <= value <= 1000000:
+        return None
+    return value
+
+
+def _config_versions():
+    """(auth_version, calendar_version) or None to fail closed."""
+    cfg, _present = _read_config()
+    if cfg is None:
+        return None
+    out = []
+    for key in ("auth_version", "calendar_version"):
+        value = _coerce_version(cfg.get(key, 1))
+        if value is None:
+            return None
+        out.append(value)
+    return tuple(out)
+
+
+def _auth_version():
+    versions = _config_versions()
+    return str(versions[0]) if versions is not None else None
+
+
+def _is_ascii(value):
+    return isinstance(value, str) and value.isascii()
+
+
 def _portal_access_valid():
+    # One format everywhere: exp.version.hmac, hmac =
+    # HMAC-SHA256(portal secret, "salary-portal:{exp}.{version}").
+    # Legacy/other-variant tokens are rejected so auth_version revokes.
     token = request.cookies.get(PORTAL_ACCESS_COOKIE, "")
-    if not token or not PORTAL_SECRET:
+    if not token or not isinstance(PORTAL_SECRET, str) or len(PORTAL_SECRET) < 32 or not _is_ascii(token) or len(token) > 256:
         return False
-    import hmac, hashlib
-    expected = hmac.new(PORTAL_SECRET.encode(), b"salary-portal", hashlib.sha256).hexdigest()
-    return hmac.compare_digest(token, expected)
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    exp_str, version, sig = parts
+    if not re.fullmatch(r'[1-9][0-9]{0,11}', exp_str):
+        return False
+    if not re.fullmatch(r'[0-9a-f]{64}', sig):
+        return False
+    expected_version = _auth_version()
+    if expected_version is None or version != expected_version:
+        return False
+    exp = int(exp_str)
+    now = int(time.time())
+    if exp <= now or exp > now + 31 * 24 * 60 * 60:
+        return False
+    expected = hmac.new(PORTAL_SECRET.encode("utf-8"),
+                        f"salary-portal:{exp}.{version}".encode("ascii"),
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig.encode("ascii"), expected.encode("ascii"))
+
+
+def _host_allowed():
+    raw = os.environ.get('SALARY_ALLOWED_HOSTS', '')
+    allowed = [item.strip().lower().rstrip('.') for item in raw.split(',') if item.strip()]
+    if not allowed:
+        return True
+    host = (request.host or '').strip().lower().rstrip('.')
+    hostname = host
+    if host.startswith('['):
+        hostname = host.split(']', 1)[0] + ']'
+    elif ':' in host:
+        hostname = host.rsplit(':', 1)[0]
+    for item in allowed:
+        if item == host or item == hostname:
+            return True
+        if item.startswith('*.') and hostname.endswith(item[1:]) and hostname != item[2:]:
+            return True
+    return False
+
+
+def _csrf_cookie_values():
+    """All csrf_token cookie values sent (legacy duplicates included).
+
+    Accepting a supplied token matching any cookie the browser sent
+    keeps double-submit protection while duplicate mount-path vs
+    path=/ (or Secure/non-Secure) cookies cannot make JS and the
+    server read different tokens."""
+    values = []
+    for part in (request.headers.get('Cookie', '') or '').split(';'):
+        name, _, value = part.strip().partition('=')
+        if name == CSRF_COOKIE and value and value not in values:
+            values.append(value)
+    return values
+
+def _csrf_valid():
+    supplied = request.form.get(CSRF_COOKIE, "") or request.headers.get('X-CSRF-Token', "")
+    if not _CSRF_RE.fullmatch(supplied or ''):
+        return False
+    return any(_CSRF_RE.fullmatch(v) and hmac.compare_digest(v.encode('ascii'), supplied.encode('ascii'))
+               for v in _csrf_cookie_values())
+
+@app.context_processor
+def _inject_csrf_token():
+    values = [v for v in _csrf_cookie_values() if _CSRF_RE.fullmatch(v)]
+    if values:
+        return {'csrf_token': values[0]}
+    token = getattr(g, 'csrf_token_to_set', None)
+    if not token:
+        token = secrets.token_urlsafe(32)
+        g.csrf_token_to_set = token
+    return {'csrf_token': token}
+
+
+def _origin_valid():
+    # CSRF token is primary; Origin and Referer, when present, must each
+    # match Host, and a cross-site fetch is rejected outright. Scheme is
+    # not compared: a TLS-terminating proxy may present http internally
+    # unless SALARY_TRUST_PROXY=1 is set. Host must match.
+    fetch_site = request.headers.get('Sec-Fetch-Site', '').strip().lower()
+    if fetch_site and fetch_site not in ('same-origin', 'same-site', 'none'):
+        return False
+    if fetch_site == 'same-origin':
+        # Browser fetch metadata cannot be spoofed by a web attacker;
+        # proxy Host/port differences must not reject genuine posts.
+        # The CSRF token check still applies.
+        return True
+    for header in ('Origin', 'Referer'):
+        value = request.headers.get(header, '').strip()
+        if not value:
+            continue
+        if not _is_ascii(value) or len(value) > 2048:
+            return False
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return False
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            return False
+        if parsed.username or parsed.password or parsed.fragment:
+            return False
+        origin_host = (parsed.hostname or '').lower().rstrip('.')
+        hosts = {(request.host or '').lower().rsplit(':', 1)[0].rstrip('.')}
+        forwarded = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip().lower()
+        if forwarded:
+            hosts.add(forwarded.rsplit(':', 1)[0].rstrip('.'))
+        if origin_host not in hosts:
+            return False
+        if header == 'Origin' and (parsed.path not in ('', '/') or parsed.query):
+            return False
+    return True
+
+
+def _plain_error(message, status):
+    body = ("<!doctype html><html lang=zh-HK><head><meta charset=utf-8>"
+            f"<title>{escape(WORK_TITLE or '散工')}</title></head><body style=\"font-family:sans-serif;padding:20px\">"
+            f"<p>{escape(message)}</p><p><a href=\"{escape(url_for('index'))}\">返回</a></p>"
+            "</body></html>")
+    return Response(body, status=status, mimetype='text/html; charset=utf-8')
+
 
 @app.before_request
 def require_portal_login():
-    if not _portal_access_valid():
-        return "需要先由 iframe.py 登入。", 401
+    if not _host_allowed():
+        return _plain_error('請求被拒絕。', 400)
+    # Cyberpunk 背景圖是公開的裝飾圖片，不含薪資資料，免登入都可以載入。
+    # /calendar.ics 由 route 入面嘅 token 把關，俾日曆 App 訂閱同步用。
+    exempt = request.path in ("/cyberpunk2077.jpg", "/calendar.ics")
+    if not exempt and not _portal_access_valid():
+        resp = _plain_error('需要先由 iframe.py 登入。', 401)
+        if request.cookies.get(PORTAL_ACCESS_COOKIE):
+            resp.delete_cookie(PORTAL_ACCESS_COOKIE, path='/', samesite='Lax', secure=bool(request.is_secure))
+        return resp
+    if request.method == 'POST' and (not _origin_valid() or not _csrf_valid()):
+        return _plain_error('CSRF check failed（請求驗證失敗），請重新整理頁面再試。', 403)
+    return None
+
+
+@app.after_request
+def add_security_headers(resp):
+    resp.headers['Cache-Control'] = 'no-store, private'
+    resp.headers['Pragma'] = 'no-cache'
+    resp.headers['Expires'] = '0'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['X-Frame-Options'] = 'SAMEORIGIN'
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    resp.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
+    resp.headers['Cross-Origin-Resource-Policy'] = 'same-origin'
+    resp.headers['Content-Security-Policy'] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "font-src 'self' data:; connect-src 'self'; media-src 'self' data: blob:; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+    )
+    if request.is_secure:
+        resp.headers['Strict-Transport-Security'] = 'max-age=31536000'
+    # Double-submit CSRF cookie, one name/path in all apps
+    # (csrf_token, path=/) so portal/job frames share it; JS reads
+    # it at submit time. Only set when missing/invalid -- never overwrite a
+    # valid token another frame may be using. Expire any legacy
+    # mount-path duplicate so browsers stop sending two csrf_token cookies.
+    if request.script_root:
+        for secure_flag in (True, False):
+            resp.delete_cookie(CSRF_COOKIE, path=request.script_root,
+                               samesite='Lax', secure=secure_flag)
+    if (request.method == 'GET' and request.path not in ('/cyberpunk2077.jpg', '/calendar.ics')
+            and _portal_access_valid()):
+        values = [v for v in _csrf_cookie_values() if _CSRF_RE.fullmatch(v)]
+        token_to_set = getattr(g, 'csrf_token_to_set', None)
+        if token_to_set and not values:
+            resp.set_cookie(
+                CSRF_COOKIE, token_to_set, max_age=30 * 24 * 60 * 60,
+                path='/', samesite='Lax',
+                secure=bool(request.is_secure), httponly=False,
+            )
+        elif len(values) > 1:
+            resp.set_cookie(
+                CSRF_COOKIE, values[0], max_age=30 * 24 * 60 * 60,
+                path='/', samesite='Lax',
+                secure=bool(request.is_secure), httponly=False,
+            )
+        elif not values:
+            resp.set_cookie(
+                CSRF_COOKIE, secrets.token_urlsafe(32), max_age=30 * 24 * 60 * 60,
+                path='/', samesite='Lax',
+                secure=bool(request.is_secure), httponly=False,
+            )
+    return resp
+
+
+@app.route("/cyberpunk2077.jpg")
+def cyberpunk2077_background():
+    bg_path = os.path.join(BASE_DIR, "cyberpunk2077.jpg")
+    if not os.path.isfile(bg_path):
+        return "Not found.", 404
+    return send_file(bg_path, mimetype="image/jpeg", conditional=True)
+
+
 WEEKDAY_CN = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 WEEKDAY_EXCEL = ["一", "二", "三", "四", "五", "六", "日"]
 
+def _clean_number(value):
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+def _display_number(value):
+    value = _clean_number(round(float(value), 6))
+    return str(value)
+
+def _coerce_number(value, hi):
+    """Stored hours/rate as int/float, or None if not a usable number.
+
+    Decimal values and numeric strings from legacy files are accepted;
+    booleans, NaN/infinity, negatives and absurd magnitudes are not.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+    elif isinstance(value, str) and _DECIMAL_RE.match(value.strip()):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number) or not 0 <= number <= hi:
+        return None
+    return _clean_number(number)
+
+def _validate_number(value, lo, hi, label):
+    number = _coerce_number(value, hi)
+    if number is None or number < lo:
+        raise ValueError(f"{label}必須介乎 {_display_number(lo)} 至 {_display_number(hi)}。")
+    return number
+
+def _stored_date(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _DATE_RE.match(text):
+        return None
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return text
+
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    return str(value)
+
+def _salvage_record(record):
+    """Normalised copy of a stored record, or None if unusable.
+
+    Lenient on purpose: decimal hours/rate, hours above the 24-hour
+    form cap (e.g. a legacy 30), an empty/missing/null note, numeric
+    strings and unknown extra keys are all preserved. Only a record
+    with no real date or no usable hours/rate is dropped, and the
+    original file is preserved to .corrupt before any overwrite.
+    """
+    if not isinstance(record, dict):
+        return None
+    date_text = _stored_date(record.get("date"))
+    if date_text is None:
+        return None
+    hours = _coerce_number(record.get("hours", 0), 100000)
+    rate = _coerce_number(record.get("rate", 0), 1000000)
+    if hours is None or rate is None:
+        return None
+    note = record.get("note", "")
+    if note is None:
+        note = ""
+    elif not isinstance(note, str):
+        if isinstance(note, bool) or not isinstance(note, (int, float)) \
+                or not math.isfinite(float(note)):
+            return None
+        note = str(_clean_number(float(note)))
+    if len(note) > 10000:
+        return None
+    out = {str(k): _json_safe(v) for k, v in record.items()}
+    out.update({"date": date_text, "hours": hours, "rate": rate, "note": note})
+    return out
+
+def _salvage_data(data):
+    """(records, clean) for a parsed list, or (None, False).
+
+    Every salvageable record is kept, including duplicate dates.
+    clean is False when anything had to be dropped/coerced or a date
+    repeats, meaning the original bytes must be preserved to .corrupt
+    before the file is overwritten.
+    """
+    if not isinstance(data, list):
+        return None, False
+    records = []
+    seen = set()
+    clean = True
+    for record in data:
+        salvaged = _salvage_record(record)
+        if salvaged is None:
+            clean = False
+            continue
+        if salvaged["date"] in seen:
+            clean = False
+        seen.add(salvaged["date"])
+        if salvaged != record:
+            clean = False
+        records.append(salvaged)
+    return records, clean
+
+def _validate_record(record, strict=True):
+    if strict:
+        if not isinstance(record, dict):
+            raise ValueError("記錄格式無效。")
+        if _strict_date(record.get("date")) is None:
+            raise ValueError("記錄格式無效。")
+        _validate_number(record.get("hours"), 0, 24, "工時")
+        _validate_number(record.get("rate"), 0, 10000, "時薪")
+        note = record.get("note", "")
+        if not isinstance(note, str) or len(note) > 100 or \
+                any(ord(ch) < 32 or ord(ch) == 127 for ch in note):
+            raise ValueError("記錄格式無效。")
+        return record
+    salvaged = _salvage_record(record)
+    if salvaged is None:
+        raise ValueError("記錄格式無效。")
+    return salvaged
+
+def _validate_data(data):
+    records, _clean = _salvage_data(data)
+    if records is None or len(records) != len(data):
+        raise ValueError("資料格式無效。")
+    return records
+
+def _parse_data_raw(raw):
+    """(records_or_None, clean, had_entries) for raw file bytes."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, False, bool(raw.strip())
+    if not isinstance(data, list):
+        return None, False, True
+    records, clean = _salvage_data(data)
+    return records, clean, bool(data)
+
+def _salvage_objects_raw(raw):
+    """Complete record objects from a syntactically corrupt file."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    decoder = json.JSONDecoder()
+    records = []
+    idx = 0
+    attempts = 0
+    while idx < len(text) and attempts < 200000:
+        start = text.find("{", idx)
+        if start < 0:
+            break
+        attempts += 1
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+        except ValueError:
+            idx = start + 1
+            continue
+        salvaged = _salvage_record(obj) if isinstance(obj, dict) else None
+        if salvaged is not None:
+            records.append(salvaged)
+        idx = start + max(end, 1)
+    return records
+
+def _read_raw(path):
+    """File bytes, None if absent; other OSErrors propagate."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+def _read_data_file(path):
+    raw = _read_raw(path)
+    if raw is None:
+        raise FileNotFoundError(path)
+    records, _clean, _had = _parse_data_raw(raw)
+    if records is None:
+        raise ValueError("資料格式無效。")
+    return records
+
 def load_data():
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
+    with _data_lock():
+        for path in (DATA_FILE, DATA_BACKUP_FILE):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        try:
+            main_raw = _read_raw(DATA_FILE)
+        except OSError:
+            main_raw = None
+            main_unreadable = True
+        else:
+            main_unreadable = False
+        if main_raw is None and not main_unreadable:
+            return []
+        if main_raw is not None:
+            records, _clean, had_entries = _parse_data_raw(main_raw)
+            # A readable list is salvaged record by record; never fall
+            # back to the older backup just because some legacy records
+            # are decimal, duplicated or invalid. An empty list is a
+            # legitimate "all deleted" state, not corruption.
+            if records is not None and (records or not had_entries):
+                return records
+        # Corrupt / unreadable / nothing salvageable: backup first,
+        # then complete objects salvaged from the corrupt main file.
+        backup_records = None
+        try:
+            backup_raw = _read_raw(DATA_BACKUP_FILE)
+        except OSError:
+            backup_raw = None
+        if backup_raw is not None:
+            backup_records, _clean, _had = _parse_data_raw(backup_raw)
+            if backup_records:
+                return backup_records
+        if main_raw:
+            salvaged = _salvage_objects_raw(main_raw)
+            if salvaged:
+                return salvaged
+        if backup_records is not None:
+            return backup_records
+        if backup_raw:
+            salvaged = _salvage_objects_raw(backup_raw)
+            if salvaged:
+                return salvaged
+        return []
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+def _preserve_corrupt(path, raw):
+    """Keep raw bytes at <path>.corrupt before overwriting path.
+
+    An existing identical copy is reused; a different earlier copy is
+    never overwritten (a timestamped sibling is written instead).
+    Raises OSError on failure so the caller aborts the overwrite
+    rather than silently losing the original data.
+    """
+    base = path + ".corrupt"
+    try:
+        existing = _read_raw(base)
+    except OSError:
+        existing = b"\0unreadable"
+    if existing == raw:
+        return base
+    candidate = base if existing is None else \
+        f"{base}.{datetime.now():%Y%m%d%H%M%S%f}"
+    for attempt in range(100):
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            candidate = f"{base}.{datetime.now():%Y%m%d%H%M%S%f}.{attempt}"
+            continue
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.unlink(candidate)
+            except OSError:
+                pass
+            raise
+        _fsync_dir(os.path.dirname(candidate) or ".")
+        return candidate
+    raise OSError("無法保留損壞的資料檔備份。")
+
+def _atomic_write_json(path, data):
+    directory = os.path.dirname(path) or '.'
+    _ensure_private_dir(directory)
+    fd, tmp_path = tempfile.mkstemp(prefix='.job-', suffix='.tmp', dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        _fsync_dir(directory)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    records = _validate_data(data)
+    with _data_lock():
+        _ensure_private_dir(JSON_DIR)
+        main_raw = _read_raw(DATA_FILE)
+        if main_raw is not None:
+            previous, clean, _had = _parse_data_raw(main_raw)
+            if clean and previous is not None:
+                # Normal generation roll: previous main becomes .bak.
+                # Preserve a corrupt .bak first so it is not lost either.
+                backup_raw = _read_raw(DATA_BACKUP_FILE)
+                if backup_raw is not None:
+                    _b_records, backup_clean, _b_had = _parse_data_raw(backup_raw)
+                    if not backup_clean:
+                        _preserve_corrupt(DATA_BACKUP_FILE, backup_raw)
+                _atomic_write_json(DATA_BACKUP_FILE, previous)
+            else:
+                # Corrupt/legacy main: preserve its exact bytes to
+                # .corrupt before overwriting, and leave .bak untouched
+                # as the older recovery copy. If preservation fails,
+                # _preserve_corrupt raises and main is not overwritten.
+                _preserve_corrupt(DATA_FILE, main_raw)
+        _atomic_write_json(DATA_FILE, records)
+
+
+def _strict_date(value):
+    text = str(value or '').strip()
+    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', text):
+        return None
+    try:
+        parsed = datetime.strptime(text, '%Y-%m-%d').date()
+    except ValueError:
+        return None
+    if parsed.isoformat() != text or not (1970 <= parsed.year <= 2100):
+        return None
+    return parsed
+
+
+def _strict_int(value, minimum, maximum):
+    text = str(value if value is not None else '').strip()
+    if not re.fullmatch(r'[0-9]{1,6}', text):
+        return None
+    number = int(text)
+    return number if minimum <= number <= maximum else None
+
+
+def _strict_number(value, minimum, maximum):
+    # Decimal hours/rate from a form field (plain decimal notation).
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = _coerce_number(value, maximum)
+    else:
+        text = str(value if value is not None else '').strip()
+        if not _DECIMAL_RE.match(text):
+            return None
+        number = _coerce_number(float(text), maximum)
+    if number is None or number < minimum:
+        return None
+    return number
+
+
+def validate_note_form(form):
+    choice = str(form.get('note_type', '')).strip().lower()
+    allowed = {'null': 'null', 'paid': 'Paid', 'off': 'Off'}
+    if choice in allowed:
+        return allowed[choice], None
+    if choice != 'other':
+        return None, '備註類型不正確。'
+    note = str(form.get('custom_note', '')).strip()
+    if len(note) > 100 or any(ord(ch) < 32 or ord(ch) == 127 for ch in note):
+        return None, '自訂備註最多 100 個字，且不可包含控制字元。'
+    if note and note.lower() in allowed:
+        return None, '自訂備註不可使用保留字。'
+    return note, None
+
 
 def resolve_note_form(form):
-                                         
-    choice = form.get("note_type")
-    if choice is None:
-        return str(form.get("note", "")).strip()
-    if str(choice).strip().lower() == "other":
-        return str(form.get("custom_note", "")).strip()
-    allowed = {"null": "null", "paid": "Paid", "off": "Off"}
-    return allowed.get(str(choice).strip().lower(), str(choice).strip())
+    note, _error = validate_note_form(form)
+    return note or ''
+
+
+def _valid_clock_time(value):
+    text = str(value or '').strip()
+    if not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', text):
+        return None
+    return text
+
+
+def special_work_time_from_record(record):
+    if not isinstance(record, dict):
+        return None
+    raw = record.get("special_work_time")
+    if isinstance(raw, dict):
+        start = _valid_clock_time(raw.get("start"))
+        end = _valid_clock_time(raw.get("end"))
+    else:
+        start = _valid_clock_time(record.get("special_work_start"))
+        end = _valid_clock_time(record.get("special_work_end"))
+    if not start or not end or start == end:
+        return None
+    return {"start": start, "end": end}
+
+
+def resolve_special_work_time(form, existing=None, preserve_existing=False):
+    action = str(form.get("special_work_action", "")).strip().lower()
+    if action == "remove":
+        return None, False
+    if action == "preserve" and preserve_existing:
+        if existing and isinstance(existing, dict) and (
+                'special_work_time' in existing or 'special_work_start' in existing or 'special_work_end' in existing):
+            preserved = special_work_time_from_record(existing)
+            return preserved, preserved is None
+        return None, False
+    if action == "" and not preserve_existing:
+        return None, False
+    if action == "" and preserve_existing:
+        return resolve_special_work_time({'special_work_action': 'preserve'}, existing, True)
+    if action != "add":
+        return None, True
+    start = _valid_clock_time(form.get("special_work_start"))
+    end = _valid_clock_time(form.get("special_work_end"))
+    if not start or not end or start == end:
+        return None, True
+    return {"start": start, "end": end}, False
+
+
+def _validate_record_fields(form, max_hours=24, max_rate=10000, allow_legacy_date=None):
+    """Return (date_text, hours, rate, note, error_message)."""
+    parsed_date = _strict_date(form.get('date'))
+    if parsed_date is None and allow_legacy_date and str(form.get('date', '')).strip() == allow_legacy_date and _stored_date(allow_legacy_date) is not None:
+        parsed_date = datetime.strptime(allow_legacy_date, '%Y-%m-%d').date()
+    if parsed_date is None:
+        return None, None, None, None, '日期不正確（年份須為 1970–2100，格式 YYYY-MM-DD）。'
+    note, error = validate_note_form(form)
+    if error:
+        return None, None, None, None, error
+    # New records cap hours at 24; editing a legacy record passes its
+    # original hours/rate as the cap so e.g. 30h can be kept unchanged.
+    hours = _strict_number(form.get('hours'), 0, max_hours)
+    rate = _strict_number(form.get('rate'), 0, max_rate)
+    if hours is None:
+        return None, None, None, None, f'工時必須為 0–{_display_number(max_hours)} 的數字（可含小數）。'
+    if rate is None:
+        return None, None, None, None, f'時薪必須為 0–{_display_number(max_rate)} 的數字（可含小數）。'
+    if note == 'Off':
+        hours = rate = 0
+    return parsed_date.isoformat(), hours, rate, note, None
+
 
 def calc_record(r):
+    if not isinstance(r, dict):
+        return 0, 0
     note = str(r.get("note", "")).strip().lower()
     if note == "off":
         return 0, 0
-    try:
-        hours = int(float(r.get("hours", DEFAULT_HOURS) or 0))
-        rate = float(r.get("rate", DEFAULT_RATE) or 0)
-    except (TypeError, ValueError):
+    hours = _coerce_number(r.get("hours", DEFAULT_HOURS), 100000)
+    rate = _coerce_number(r.get("rate", DEFAULT_RATE), 1000000)
+    if hours is None or rate is None:
         return 0, 0
-    pay = int(hours * rate)
+    pay = int(Decimal(str(hours)) * Decimal(str(rate)))
     if pay == 0:
         return 0, 0
     return hours, pay
+
+
+# --- Calendar app sync (ICS subscription feed) ---
+# Work days only: a record counts as work exactly as elsewhere in this
+# app (hours > 0 and pay > 0, so Off/Cut records and days with no record
+# produce no event). The token is v<calendar_version>.<hmac> (config
+# calendar_version; v1 when unset) using an independent secret
+# (<WORK_ID>_CALENDAR_SECRET env, id upper-cased, or the
+# json/.<WORK_ID>_calendar_secret file provisioned by the portal at
+# startup, at least 32 characters and different from the portal
+# secret). It fails closed when no such secret is configured. The
+# generated HMAC message is "calendar-feed-<WORK_ID>:v<version>"; the
+# earlier "<WORK_ID>-calendar-feed:v<version>" message and, while
+# calendar_version is 1, the legacy portal-secret token are still
+# accepted by _calendar_token_ok so existing subscriptions keep
+# updating without re-subscribing.
+def _calendar_secret():
+    # Independent secret: <WORK_ID>_CALENDAR_SECRET env (>=32, id
+    # upper-cased) or the json/.<WORK_ID>_calendar_secret file
+    # provisioned by the portal at startup. Fails closed when
+    # missing/short/equal to the portal secret; never read from
+    # config.json and never derived from the portal secret.
+    secret = os.environ.get(f"{WORK_ID.upper()}_CALENDAR_SECRET", '')
+    if len(secret) < 32:
+        secret = ''
+        try:
+            secret_path = os.path.join(JSON_DIR, f".{WORK_ID}_calendar_secret")
+            if os.path.isfile(secret_path) and not os.path.islink(secret_path):
+                with open(secret_path, 'r', encoding='utf-8') as f:
+                    secret = f.read(512).strip()
+        except OSError:
+            return None
+    if len(secret) < 32 or secret == PORTAL_SECRET:
+        return None
+    return secret
+
+def _calendar_feed_token():
+    secret = _calendar_secret()
+    if not secret:
+        return ''
+    versions = _config_versions()
+    if versions is None:
+        return ''
+    calendar_version = versions[1]
+    digest = hmac.new(secret.encode('utf-8'),
+                      f'calendar-feed-{WORK_ID}:v{calendar_version}'.encode('utf-8'),
+                      hashlib.sha256).hexdigest()
+    return f'v{calendar_version}.' + digest
+
+
+def _ics_escape(text):
+    return (str(text).replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
+
+def _ics_fold(line):
+    # RFC 5545: fold long lines at 75 octets without splitting UTF-8.
+    out, cur = [], ""
+    for ch in line:
+        if len((cur + ch).encode("utf-8")) > 75:
+            out.append(cur)
+            cur = " " + ch
+        else:
+            cur += ch
+    out.append(cur)
+    return "\r\n".join(out)
+
+def _calendar_token_ok(provided):
+    """Current token, plus legacy tokens so existing subscriptions
+    keep updating without re-subscribing: the earlier HMAC message
+    "<WORK_ID>-calendar-feed:v<version>" (same independent secret and
+    current calendar_version), and while calendar_version is still 1
+    the pre-security-update portal-secret token. Bumping
+    calendar_version revokes the legacy portal-secret token and any
+    token minted for an older version."""
+    if not provided or len(provided) > 128:
+        return False
+    try:
+        provided_b = provided.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected = _calendar_feed_token()
+    if expected and hmac.compare_digest(provided_b, expected.encode("ascii")):
+        return True
+    versions = _config_versions()
+    if versions is None:
+        return False
+    calendar_version = versions[1]
+    secret = _calendar_secret()
+    if secret:
+        earlier = f"v{calendar_version}." + hmac.new(
+            secret.encode('utf-8'),
+            f"{WORK_ID}-calendar-feed:v{calendar_version}".encode('utf-8'),
+            hashlib.sha256).hexdigest()
+        if hmac.compare_digest(provided_b, earlier.encode("ascii")):
+            return True
+    if calendar_version != 1:
+        return False
+    if not isinstance(PORTAL_SECRET, str) or not PORTAL_SECRET:
+        return False
+    legacy = hmac.new(PORTAL_SECRET.encode(),
+                      f"calendar-feed-{WORK_ID}".encode('utf-8'),
+                      hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(provided_b, legacy.encode("ascii"))
+
+
+def _calendar_feed_state(content_key):
+    """(sequence, modified_epoch) for this exact feed content.
+
+    SEQUENCE must rise when an event changes or calendar clients may
+    keep the old copy; it is persisted and bumped only when the work
+    records (hence the events) actually change."""
+    digest = hashlib.sha256(content_key.encode("utf-8")).hexdigest()
+    state = {}
+    try:
+        with open(_CALENDAR_STATE_FILE, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            state = loaded
+    except (OSError, ValueError):
+        state = {}
+    sequence = state.get("sequence")
+    modified = state.get("modified")
+    if (state.get("digest") == digest and isinstance(sequence, int)
+            and sequence >= 1 and isinstance(modified, (int, float))):
+        return sequence, float(modified)
+    sequence = sequence + 1 if isinstance(sequence, int) and sequence >= 1 else 1
+    modified = time.time()
+    try:
+        _ensure_private_dir(JSON_DIR)
+        tmp = _CALENDAR_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"digest": digest, "sequence": sequence,
+                        "modified": modified}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _CALENDAR_STATE_FILE)
+    except OSError:
+        pass
+    return sequence, modified
+
+def _calendar_response(body, modified):
+    from email.utils import formatdate
+    from flask import Response
+    etag = '"' + hashlib.sha256(body.encode("utf-8")).hexdigest() + '"'
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, private",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "ETag": etag,
+        "Last-Modified": formatdate(modified, usegmt=True),
+    }
+    inm = request.headers.get("If-None-Match", "")
+    candidates = [part.strip().removeprefix("W/") for part in inm.split(",")]
+    if etag in candidates or "*" in candidates:
+        return Response(status=304, headers=headers)
+    resp = Response(body, mimetype="text/calendar; charset=utf-8")
+    resp.headers.update(headers)
+    return resp
+
+@app.route("/calendar.ics")
+def calendar_ics():
+    from datetime import timezone
+    if not _calendar_token_ok(request.args.get("token", "")):
+        return "Not found.", 404
+    work = {}
+    for r in load_data():
+        try:
+            d = datetime.strptime(r["date"], "%Y-%m-%d").date()
+            h, t = calc_record(r)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if h > 0 and t > 0:
+            previous = work.get(d)
+            if previous is None or h > previous[0]:
+                work[d] = (h, r)
+    sequence, modified = _calendar_feed_state(json.dumps(
+        sorted((d.isoformat(), h, special_work_time_from_record(r))
+               for d, (h, r) in work.items()),
+        sort_keys=True, default=str))
+    stamp = datetime.fromtimestamp(modified, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # Default shift (Asia/Hong_Kong): 13:00 to 21:00. A record may
+    # carry an optional special_work_time; that day uses those times.
+    # The alarm is always two hours before the start time.
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
+             "PRODID:-//Salary Tool//Work Calendar//ZH-HK",
+             "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+             "X-WR-CALNAME:" + _ics_escape(f"{WORK_TITLE} 返工"),
+             "X-WR-TIMEZONE:Asia/Hong_Kong",
+             "REFRESH-INTERVAL;VALUE=DURATION:PT15M",
+             "X-PUBLISHED-TTL:PT15M",
+             "BEGIN:VTIMEZONE",
+             "TZID:Asia/Hong_Kong",
+             "BEGIN:STANDARD",
+             "DTSTART:19700101T000000",
+             "TZOFFSETFROM:+0800",
+             "TZOFFSETTO:+0800",
+             "TZNAME:HKT",
+             "END:STANDARD",
+             "END:VTIMEZONE"]
+    for d in sorted(work):
+        special = special_work_time_from_record(work[d][1])
+        start_time = special["start"] if special else "13:00"
+        end_time = special["end"] if special else "21:00"
+        end_date = d + timedelta(days=1) if special and end_time <= start_time else d
+        lines += ["BEGIN:VEVENT",
+                  "UID:" + WORK_ID + "-work-" + d.strftime("%Y%m%d") + "@salary-tool",
+                  "DTSTAMP:" + stamp,
+                  "LAST-MODIFIED:" + stamp,
+                  "SEQUENCE:%d" % sequence,
+                  "STATUS:CONFIRMED",
+                  "TRANSP:OPAQUE",
+                  "DTSTART;TZID=Asia/Hong_Kong:" + d.strftime("%Y%m%d") + "T" + start_time.replace(":", "") + "00",
+                  "DTEND;TZID=Asia/Hong_Kong:" + end_date.strftime("%Y%m%d") + "T" + end_time.replace(":", "") + "00",
+                  "SUMMARY:" + _ics_escape(f"💼 {WORK_TITLE} 返工")] + ([
+                  "DESCRIPTION:" + _ics_escape("⏰ 特別返工時間 %s-%s，鬧鐘提早2小時" % (start_time, end_time))] if special else []) + [
+                  "BEGIN:VALARM",
+                  "ACTION:DISPLAY",
+                  "DESCRIPTION:" + _ics_escape(f"💼 {WORK_TITLE} 今日返工"),
+                  "TRIGGER:-PT2H",
+                  "END:VALARM",
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+    body = "\r\n".join(_ics_fold(line) for line in lines) + "\r\n"
+    resp = _calendar_response(body, modified)
+    resp.headers["Content-Disposition"] = f'inline; filename="{WORK_ID}-work.ics"'
+    return resp
+
+app.jinja_env.globals.update(calendar_feed_token=_calendar_feed_token)
 
 def get_pay_period(data=None, period="current"):
 \
@@ -109,12 +1170,19 @@ def filter_period_records(data, period="current"):
             continue
         if start <= d <= end:
             h, t = calc_record(r)
-            records[d] = (h, t, str(r.get("note", "")))
+            if d in records:
+                # Legacy duplicate dates: aggregate for display/totals
+                # (both records stay in the data file).
+                prev_h, prev_t, prev_note = records[d]
+                records[d] = (_clean_number(round(prev_h + h, 6)),
+                              prev_t + t, prev_note or str(r.get("note", "")))
+            else:
+                records[d] = (h, t, str(r.get("note", "")))
+                if h > 0 and t > 0:
+                    work_days += 1
             total_h += h
             total_t += t
-            if h > 0 and t > 0:
-                work_days += 1
-    return start, end, records, total_h, total_t, work_days
+    return start, end, records, _clean_number(round(total_h, 6)), total_t, work_days
 
 def generate_excel(data, period="current"):
     from openpyxl import Workbook
@@ -159,13 +1227,13 @@ def generate_excel(data, period="current"):
     row += 1
     for d in sorted(records.keys()):
         h, t, _ = records[d]
-        values = [d.strftime("%m/%d"), f"星期{WEEKDAY_EXCEL[d.weekday()]}", int(h), f"$ {int(t)}"]
+        values = [d.strftime("%m/%d"), f"星期{WEEKDAY_EXCEL[d.weekday()]}", _clean_number(round(h, 6)), f"$ {int(t)}"]
         for col, v in zip(["A", "B", "C", "D"], values):
             set_cell(f"{col}{row}", v)
         row += 1
 
     ws.merge_cells(f"A{row}:B{row}")
-    set_cell(f"A{row}", f"總工時：{int(total_h)}", "E3F2FD")
+    set_cell(f"A{row}", f"總工時：{_display_number(total_h)}", "E3F2FD")
     ws.merge_cells(f"C{row}:D{row}")
     set_cell(f"C{row}", f"總工資：$ {int(total_t)}", "FFF9C4")
 
@@ -190,7 +1258,7 @@ def generate_pdf(data, period="current"):
     for d in sorted(records.keys()):
         h, p, _ = records[d]
         if h > 0:
-            rows.append([d.strftime("%m/%d"), d.strftime("%a"), str(int(h)), f"$ {int(p)}"])
+            rows.append([d.strftime("%m/%d"), d.strftime("%a"), _display_number(h), f"$ {int(p)}"])
 
     output = BytesIO()
     doc = SimpleDocTemplate(output, pagesize=A4)
@@ -259,7 +1327,7 @@ def generate_jpg(data, period="current"):
 
     for d in filtered_days:
         h, t, _ = records[d]
-        values = [d.strftime("%m/%d"), f"星期{WEEKDAY_EXCEL[d.weekday()]}", str(int(h)), f"$ {int(t)}"]
+        values = [d.strftime("%m/%d"), f"星期{WEEKDAY_EXCEL[d.weekday()]}", _display_number(h), f"$ {int(t)}"]
         x = x0
         for i, v in enumerate(values):
             draw_cell(x, y, col_w[i], row_h, v)
@@ -277,55 +1345,38 @@ HTML_TEMPLATE = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>📶CMHK📡</title>
+    <title>{{ work_title }}</title>
     <style>
         body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            background: linear-gradient(135deg, #e3f2fd 0%, #f0f7f4 50%, #e8f5e9 100%);
-            background-attachment: fixed;
-            color: #2c3e50;
             margin: 0;
             padding-top: 50px;
-            transition: opacity 0.6s ease, transform 0.6s ease, background 0.5s ease, color 0.5s ease;
+            transition: opacity 0.6s ease, transform 0.6s ease;
         }
 
-        body.dark-mode {
-            background: linear-gradient(135deg, #0d1b1e 0%, #111a14 50%, #1a241b 100%) !important;
-            color: #e2e8f0 !important;
-        }
         /* Mobile home title: hide the trailing antenna emoji on phones only. */
         @media (max-width: 600px) {
-            .cmhk-title-mobile-hide { display: none !important; }
+            .job-title-mobile-hide { display: none !important; }
         }
-        body.dark-mode .top-console {
-            background: rgba(18, 24, 20, 0.85) !important;
-            border-bottom: 1px solid rgba(76, 175, 80, 0.3) !important;
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3) !important;
-        }
-        /* Monthly speech button: maintain contrast and visibility in dark mode. */
-        body.dark-mode #cmhkMonthlySpeechBtn {
-            background: rgba(24, 38, 30, 0.96) !important;
-            color: #ffffff !important;
-            border: 1px solid rgba(76, 175, 80, 0.85) !important;
-            box-shadow: 0 0 10px rgba(76, 175, 80, 0.28) !important;
+        /* Monthly speech button: maintain contrast and visibility. */
+        body.theme-cyberpunk #jobMonthlySpeechBtn {
             opacity: 1 !important;
             filter: none !important;
         }
-        body.dark-mode #cmhkMonthlySpeechStopBtn {
+        body.theme-cyberpunk #jobMonthlySpeechStopBtn {
             background: rgba(58, 25, 28, 0.96) !important;
             color: #ffffff !important;
             border: 1px solid rgba(248, 113, 113, 0.9) !important;
             box-shadow: 0 0 10px rgba(248, 113, 113, 0.25) !important;
         }
-        body.dark-mode #cmhkMonthlySpeechStopBtn:hover,
-        body.dark-mode #cmhkMonthlySpeechStopBtn:focus-visible {
+        body.theme-cyberpunk #jobMonthlySpeechStopBtn:hover,
+        body.theme-cyberpunk #jobMonthlySpeechStopBtn:focus-visible {
             background: rgba(88, 32, 36, 1) !important;
             box-shadow: 0 0 14px rgba(248, 113, 113, 0.45) !important;
             outline: 2px solid rgba(248, 113, 113, 0.55);
             outline-offset: 2px;
         }
-        body.dark-mode #cmhkMonthlySpeechBtn:hover,
-        body.dark-mode #cmhkMonthlySpeechBtn:focus-visible {
+        body.theme-cyberpunk #jobMonthlySpeechBtn:hover,
+        body.theme-cyberpunk #jobMonthlySpeechBtn:focus-visible {
             background: rgba(38, 62, 46, 1) !important;
             border-color: #81c784 !important;
             box-shadow: 0 0 14px rgba(129, 199, 132, 0.5) !important;
@@ -333,68 +1384,53 @@ HTML_TEMPLATE = """
             outline-offset: 2px;
         }
 
-        body.dark-mode .top-console input,
-        body.dark-mode .top-console select,
-        body.dark-mode .top-console button {
-            background: rgba(20, 30, 24, 0.6) !important;
-            color: #e2e8f0 !important;
-            border: 1px solid rgba(76, 175, 80, 0.4) !important;
-        }
-        body.dark-mode .card {
-            background: rgba(22, 32, 26, 0.45) !important;
-            border: 1px solid rgba(76, 175, 80, 0.25) !important;
-            box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.35) !important;
-            color: #e2e8f0 !important;
-        }
-        body.dark-mode .stat-box {
-            background: rgba(30, 50, 38, 0.4) !important;
-            border: 1px solid rgba(76, 175, 80, 0.3) !important;
-            color: #e2e8f0 !important;
-            border-left: 5px solid #4caf50;
-        }
-        body.dark-mode table {
+        body.theme-cyberpunk table {
             background: rgba(20, 30, 24, 0.35) !important;
             color: #e2e8f0 !important;
         }
-        body.dark-mode .calendar-card { background: rgba(20,28,24,0.32) !important; border-color: rgba(255,255,255,0.20) !important; }
-        body.dark-mode .calendar-card table { background: rgba(20,30,24,0.22) !important; }
-        body.dark-mode .calendar-card th { background: rgba(255,255,255,0.08) !important; }
-        body.dark-mode th, body.dark-mode td {
+        body.theme-cyberpunk th, body.theme-cyberpunk td {
             border: 1px solid rgba(76, 175, 80, 0.2) !important;
         }
-        body.dark-mode th {
-            background-color: rgba(30, 50, 38, 0.6) !important;
-            color: #81c784 !important;
-        }
-        body.dark-mode details summary {
-            color: #81c784 !important;
-        }
-        body.dark-mode details summary:hover {
+        body.theme-cyberpunk details summary:hover {
             color: #a5d6a7 !important;
-        }
-        body.dark-mode .login-card {
-            background: rgba(22, 32, 26, 0.65) !important;
-            border: none !important;
-            box-shadow: none !important;
-        }
-        body.dark-mode .login-card h2 {
-            color: #a5d6a7 !important;
-        }
-        body.dark-mode .login-card input,
-        body.dark-mode .login-card select {
-            background: rgba(20, 30, 24, 0.8) !important;
-            border: 2px solid rgba(76, 175, 80, 0.5) !important;
-            color: #e2e8f0 !important;
-        }
-        body.dark-mode .system-switch-link {
-            color: #81c784 !important;
-            background: rgba(76, 175, 80, 0.15) !important;
-            border: 1px solid rgba(76, 175, 80, 0.3) !important;
-        }
-        body.dark-mode .system-switch-link:hover {
-            background: rgba(76, 175, 80, 0.3) !important;
         }
 
+        /* Cyberpunk 2077 HUD. Poster is the background: translucent overlay + glass cards, poster shows through. Functional cell colours are NEON (Paid=yellow, work=neon green, off=red). Layout unchanged. */
+        @keyframes cpTodayPulse { 0%,100% { filter: drop-shadow(0 0 5px rgba(252,238,10,.85)) drop-shadow(0 0 12px rgba(252,238,10,.55)); outline-color: rgba(252,238,10,.95); } 50% { filter: drop-shadow(0 0 9px rgba(0,240,255,.95)) drop-shadow(0 0 22px rgba(0,240,255,.75)); outline-color: rgba(0,240,255,.95); } }
+        body.theme-cyberpunk { background-color: #05010f !important; background-image: linear-gradient(180deg, rgba(5,1,15,.30) 0%, rgba(5,1,15,.42) 45%, rgba(5,1,15,.58) 100%), repeating-linear-gradient(0deg, rgba(255,255,255,.03) 0 1px, transparent 1px 3px), repeating-linear-gradient(90deg, rgba(0,240,255,.03) 0 1px, transparent 1px 90px), url('/cyberpunk2077.jpg') !important; background-size: cover !important; background-position: center 12% !important; background-attachment: fixed !important; background-repeat: no-repeat !important; color: #e8f6ff !important; font-family: "Rajdhani", "Orbitron", system-ui, sans-serif !important; }
+        body.theme-cyberpunk .top-console { background: rgba(5,1,15,.58) !important; backdrop-filter: blur(8px) !important; border-bottom: 3px solid #fcee0a !important; box-shadow: inset 0 -3px 0 rgba(0,240,255,.5), 0 0 18px rgba(0,240,255,.35) !important; }
+        body.theme-cyberpunk .card, body.theme-cyberpunk .calendar-card { background: rgba(5,1,15,.52) !important; backdrop-filter: blur(6px) saturate(160%) !important; -webkit-backdrop-filter: blur(6px) saturate(160%) !important; border: 1px solid rgba(252,238,10,.85) !important; border-top: 3px solid #fcee0a !important; box-shadow: inset 0 6px 0 rgba(0,240,255,.30), 0 0 0 1px rgba(0,240,255,.35), 0 10px 30px rgba(0,0,0,.5) !important; color: #e8f6ff !important; }
+        body.theme-cyberpunk .calendar-card table { background: transparent !important; border: 0 !important; box-shadow: none !important; }
+        body.theme-cyberpunk .calendar-card td:not([style*="background-color"]) { background-color: rgba(5,1,15,.30) !important; }
+        body.theme-cyberpunk .calendar-card td[style*="background-color: #FFD54F"] { background-color: #fcee0a !important; color: #000 !important; border-color: #fcee0a !important; box-shadow: 0 0 12px rgba(252,238,10,.45) !important; }
+        body.theme-cyberpunk .calendar-card td[style*="background-color: #388E3C"] { background-color: #00e676 !important; color: #000 !important; border-color: #00e676 !important; }
+        body.theme-cyberpunk .calendar-card td[style*="background-color: #388E3C"] .calendar-pay, body.theme-cyberpunk .calendar-card td[style*="background-color: #388E3C"] b { color: #000 !important; }
+        body.theme-cyberpunk .calendar-card td[style*="background-color: #4A2E2B"] { background-color: rgba(255,0,60,.62) !important; color: #fff !important; border-color: #ff003c !important; }
+        body.theme-cyberpunk .calendar-card td[style*="background-color: #4A2E2B"] span { color: #fff !important; }
+        body.theme-cyberpunk th { background-color: #fcee0a !important; background-image: repeating-linear-gradient(-45deg, rgba(0,0,0,.14) 0 8px, transparent 8px 16px) !important; color: #000 !important; font-family: "Orbitron", "Rajdhani", system-ui, sans-serif !important; font-weight: 800 !important; letter-spacing: .10em !important; }
+        body.theme-cyberpunk th, body.theme-cyberpunk td { border-color: rgba(0,240,255,.30) !important; }
+        body.theme-cyberpunk .calendar-card td b { font-family: "Orbitron", "Rajdhani", sans-serif !important; }
+        body.theme-cyberpunk .stat-box { background: rgba(5,1,15,.52) !important; border: 1px solid rgba(252,238,10,.55) !important; border-left: 5px solid #fcee0a !important; color: #e8f6ff !important; }
+        body.theme-cyberpunk .top-console button, body.theme-cyberpunk input, body.theme-cyberpunk select { background-color: rgba(5,1,15,.65) !important; color: #fcee0a !important; border: 1px solid #00f0ff !important; }
+        body.theme-cyberpunk input:focus, body.theme-cyberpunk select:focus { border-color: #fcee0a !important; box-shadow: 0 0 0 3px rgba(252,238,10,.30) !important; outline: none !important; }
+        body.theme-cyberpunk .btn-success { background: #fcee0a !important; color: #000 !important; border-color: #fcee0a !important; font-family: "Orbitron", sans-serif !important; font-weight: 800 !important; letter-spacing: .06em !important; text-transform: uppercase !important; clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px) !important; box-shadow: 0 0 18px rgba(252,238,10,.55) !important; }
+        body.theme-cyberpunk .btn-danger { background: #ff003c !important; color: #fff !important; border-color: #ff003c !important; font-family: "Orbitron", sans-serif !important; font-weight: 800 !important; clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px) !important; }
+        body.theme-cyberpunk #consoleDetails > summary > span:first-of-type { background: linear-gradient(135deg, #fcee0a, #ffd900) !important; color: #000 !important; border-color: #00f0ff !important; text-shadow: 2px 0 rgba(0,240,255,.7), -2px 0 rgba(255,0,60,.7) !important; box-shadow: 0 0 20px rgba(252,238,10,.55) !important; font-family: "Orbitron", sans-serif !important; }
+        body.theme-cyberpunk .income-total { background: #fcee0a !important; color: #000 !important; border-color: #00f0ff !important; font-family: "Orbitron", "Rajdhani", system-ui, sans-serif !important; font-weight: 800 !important; box-shadow: 0 0 18px rgba(252,238,10,.55) !important; text-shadow: 1px 0 rgba(0,240,255,.6), -1px 0 rgba(255,0,60,.6) !important; }
+        body.theme-cyberpunk #jobDayPopup { background: rgba(5,1,15,.88) !important; border-color: #fcee0a !important; box-shadow: 0 0 24px rgba(0,240,255,.35) !important; }
+        body.theme-cyberpunk #jobDayPopup button[data-action] { background: rgba(0,240,255,.14) !important; border: 1px solid rgba(0,240,255,.4) !important; }
+        body.theme-cyberpunk details summary { color: #fcee0a !important; font-family: "Orbitron", sans-serif !important; letter-spacing: .06em !important; }
+        body.theme-cyberpunk #jobDatePickerPopup { background: rgba(5,1,15,.92) !important; border: 1px solid #fcee0a !important; color: #e8f6ff !important; }
+        body.theme-cyberpunk #jobDatePickerPopup .dp-day.dp-selected { background: #fcee0a !important; color: #000 !important; }
+        body.theme-cyberpunk #jobDatePickerPopup .dp-day.dp-today { border-color: #00f0ff !important; color: #00f0ff !important; }
+        body.theme-cyberpunk #jobMonthlySpeechBtn { background: rgba(5,1,15,.65) !important; color: #fcee0a !important; border: 1px solid #fcee0a !important; box-shadow: 0 0 12px rgba(252,238,10,.4) !important; }
+        body.theme-cyberpunk h4 code { color: #fcee0a !important; background: rgba(5,1,15,.6) !important; border: 1px solid rgba(252,238,10,.5) !important; }
+        /* Today glow: pulse animates filter/outline because keyframed
+           box-shadow is suppressed by !important box-shadow rules on
+           calendar cells (Paid cell). The strong selector makes
+           the static glow shadow win over those rules. */
+        body.theme-cyberpunk .calendar-card td.calendar-day-cell[style*="border: 2px solid #38ef7d"],
+        body.theme-cyberpunk .calendar-day-cell[style*="border: 2px solid #38ef7d"] { border-color: #fcee0a !important; box-shadow: 0 0 18px rgba(252,238,10,.75), 0 0 34px rgba(0,240,255,.45), inset 0 0 12px rgba(252,238,10,.55) !important; outline-width: 2px !important; outline-style: solid !important; outline-color: rgba(252,238,10,.95); outline-offset: -2px; border-radius: 8px !important; transform: none !important; position: relative; z-index: 5; animation: cpTodayPulse 1.6s ease-in-out infinite !important; }
         body.fade-out {
             opacity: 0;
             transform: scale(1.05);
@@ -417,7 +1453,7 @@ HTML_TEMPLATE = """
         .top-console summary::-webkit-details-marker {
             display: none;
         }
-        /* Match the Cargo control title pill: same glass finish, typography and depth. */
+        /* Match the sibling job control title pill: same glass finish, typography and depth. */
         #consoleDetails > summary > span:first-of-type {
             font-family: inherit !important;
             font-size: 0.85rem !important;
@@ -439,18 +1475,6 @@ HTML_TEMPLATE = """
             -webkit-backdrop-filter: blur(18px) saturate(180%);
             backdrop-filter: blur(18px) saturate(180%);
         }
-        [data-bs-theme="light"] #consoleDetails > summary > span:first-of-type,
-        body.light-mode #consoleDetails > summary > span:first-of-type {
-            color: #111111 !important;
-            background: linear-gradient(135deg, rgba(255,255,255,.96), rgba(230,240,235,.86)) !important;
-            border-color: rgba(255,255,255,.95) !important;
-            box-shadow: 0 4px 14px rgba(20,40,30,.16), inset 0 1px 1px rgba(255,255,255,.95) !important;
-            text-shadow: none !important;
-        }
-        body.salary-3d-mode #consoleDetails > summary > span:first-of-type {
-            transform: translateZ(12px);
-            box-shadow: 0 7px 0 rgba(0,0,0,.22), 0 12px 20px rgba(0,0,0,.30), inset 0 2px 0 rgba(255,255,255,.5) !important;
-        }
         .top-console input, .top-console select, .top-console button {
             padding: 4px 6px;
             border: 1px solid rgba(200, 230, 201, 0.8);
@@ -471,25 +1495,6 @@ HTML_TEMPLATE = """
         .container .card { width: 100%; max-width: none; min-width: 0; box-sizing: border-box; }
         .container .grid-2 > div { width: 100%; min-width: 0; }
         .container table { width: 100%; }
-
-        .system-switch-link {
-            display: inline-block;
-            margin-top: 6px;
-            padding: 4px 10px;
-            background: rgba(232, 245, 233, 0.7);
-            border: 1px solid rgba(163, 217, 177, 0.8);
-            border-radius: 6px;
-            color: #2e7d32;
-            text-decoration: none;
-            font-size: 13px;
-            font-weight: bold;
-            backdrop-filter: blur(4px);
-            transition: all 0.2s ease;
-        }
-        .system-switch-link:hover {
-            background: rgba(200, 230, 201, 0.9);
-            color: #1b5e20;
-        }
 
         .card {
             background: rgba(255, 255, 255, 0.45);
@@ -533,9 +1538,13 @@ HTML_TEMPLATE = """
         th, td { padding: 8px; border: 1px solid rgba(200, 230, 201, 0.5); word-break: normal; overflow-wrap: normal; }
         /* Liquid Glass calendar */
         .calendar-card { background: rgba(255,255,255,0.20) !important; backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255,255,255,0.48) !important; box-shadow: 0 8px 32px rgba(31,38,135,0.14), inset 0 1px 0 rgba(255,255,255,0.35) !important; }
-        .calendar-card table { background: rgba(255,255,255,0.12) !important; backdrop-filter: blur(16px) saturate(160%); -webkit-backdrop-filter: blur(16px) saturate(160%); border: 1px solid rgba(255,255,255,0.35); }
-        .calendar-card th { background: rgba(255,255,255,0.26) !important; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
-        .calendar-card td { background-color: rgba(255,255,255,0.10); border-color: rgba(255,255,255,0.30) !important; }
+        .job-calendar-responsive { width: 100%; max-width: 100%; min-width: 0; overflow-x: clip; overflow-y: visible; padding: 0; margin: 0; }
+        .calendar-card table { width: 100%; max-width: 100%; min-width: 0; table-layout: fixed; margin: 0; border-collapse: separate !important; border-spacing: 2px !important; border: 0 !important; border-radius: 0; overflow: visible; background: transparent !important; box-shadow: none !important; }
+        .calendar-card th { width: 14.285714%; min-width: 0; max-width: 14.285714%; padding: 4px 1px; box-sizing: border-box; border: 0 !important; border-radius: 7px; box-shadow: 0 3px 0 rgba(0,0,0,.20), 0 6px 10px rgba(0,0,0,.14), inset 0 1px 0 rgba(255,255,255,.12); font-size: clamp(10px, 2.8vw, 13px); white-space: nowrap; }
+        .calendar-card td { width: 14.285714%; min-width: 0; max-width: 14.285714%; height: 42px; padding: 1px; box-sizing: border-box; overflow: hidden; overflow-wrap: anywhere; word-break: break-word; background-color: rgba(5,1,15,.30); background-clip: padding-box; border: 1px solid rgba(255,255,255,.07) !important; border-radius: 8px; box-shadow: 0 4px 0 rgba(0,0,0,.25), 0 7px 12px rgba(0,0,0,.18), inset 0 1px 0 rgba(255,255,255,.10); font-size: clamp(10px, 2.8vw, 13px); transition: transform 180ms ease, box-shadow 180ms ease, filter 180ms ease; }
+        .calendar-card td span { font-size: clamp(8px, 2.35vw, 11px); }
+        @media (max-width: 420px) { .calendar-card th, .calendar-card td { padding: 0; } }
+        @media (prefers-reduced-motion: reduce) { .calendar-card td { transition: none !important; } .calendar-card td:hover { transform: none !important; } }
         .calendar-card td[style*="background-color: #FFD54F"] { background-color: #FFD54F !important; }
         .calendar-card td[style*="background-color: #388E3C"] { background-color: #388E3C !important; }
         .calendar-card td[style*="background-color: #4A2E2B"] { background-color: #4A2E2B !important; }
@@ -543,14 +1552,14 @@ HTML_TEMPLATE = """
         .calendar-heading .income-total { display:inline-block; font-size:16px; font-weight:bold; text-align:right; white-space:nowrap; padding:4px 8px; line-height:1.35; color:#664d03; background:#fff3cd; border:1px solid #ffecb5; border-radius:6px; box-shadow:0 2px 6px rgba(0,0,0,.12); }
         .calendar-pay { display:inline-block; white-space:nowrap; word-break:keep-all; overflow-wrap:normal; font-size:clamp(9px, 2.7vw, 11px); }
         .calendar-day-cell { cursor:pointer; transition:filter .15s ease; }
-        .calendar-day-cell:hover { filter:brightness(1.12); }
+        .calendar-day-cell:hover { position:relative; z-index:3; transform:translateY(-3px) scale(1.025); box-shadow:0 7px 0 rgba(0,0,0,.24), 0 12px 18px rgba(0,0,0,.24), inset 0 1px 0 rgba(255,255,255,.18); filter:brightness(1.08); }
         .calendar-day-cell:focus-visible { outline:2px solid #2196f3; outline-offset:-2px; }
-        #cmhkDayPopup { position:fixed; z-index:10050; display:none; gap:7px; align-items:center; padding:8px; border-radius:13px;
+        #jobDayPopup { position:absolute; z-index:10050; display:none; gap:7px; align-items:center; padding:8px; border-radius:13px;
             background:rgba(255,255,255,.94); border:1px solid rgba(100,160,120,.45); box-shadow:0 8px 28px rgba(0,0,0,.24);
             backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px); }
-        body.dark-mode #cmhkDayPopup { background:rgba(20,30,24,.96); border-color:rgba(129,199,132,.45); }
-        #cmhkDayPopup { flex-direction:row !important; flex-wrap:nowrap !important; justify-content:center !important; }
-        #cmhkDayPopup button[data-action] {
+        body.theme-cyberpunk #jobDayPopup { background:rgba(20,30,24,.96); border-color:rgba(129,199,132,.45); }
+        #jobDayPopup { flex-direction:row !important; flex-wrap:nowrap !important; justify-content:center !important; }
+        #jobDayPopup button[data-action] {
             box-sizing:border-box !important;
             display:inline-flex;
             flex:0 0 42px !important;
@@ -576,7 +1585,7 @@ HTML_TEMPLATE = """
             background:rgba(120,180,130,.16) !important;
             cursor:pointer !important;
         }
-        #cmhkDayPopup button[data-action]:hover { transform:translateY(-2px); background:rgba(76,175,80,.28) !important; }
+        #jobDayPopup button[data-action]:hover { transform:translateY(-2px); background:rgba(76,175,80,.28) !important; }
         th { background-color: rgba(232, 245, 233, 0.7); color: #2e7d32; }
         .password-container input[type="password"] {
             flex: 1;
@@ -590,126 +1599,50 @@ HTML_TEMPLATE = """
         details summary:hover { color: #1b5e20; }
     </style>
 
-<style id="salaryTool3DModeStyles">
-/* Unified EXTRA-DEPTH 3D theme shared by Cargo and CMHK; disabled in normal 2D mode. */
-body.salary-3d-mode { perspective: 1800px; perspective-origin: 50% 0; }
-body.salary-3d-mode .container,
-body.salary-3d-mode main,
-body.salary-3d-mode .content,
-body.salary-3d-mode .main-content { transform-style: preserve-3d; }
-body.salary-3d-mode .card,
-body.salary-3d-mode .calendar-card,
-body.salary-3d-mode .liquid-glass-card,
-body.salary-3d-mode .chart-container,
-body.salary-3d-mode .chart-card,
-body.salary-3d-mode .report-card,
-body.salary-3d-mode .table-responsive {
-  position: relative;
-  transform: translateZ(10px) rotateX(1.8deg);
-  transform-style: preserve-3d;
-  border: 2px solid rgba(255,255,255,.42) !important;
-  border-radius: 16px !important;
-  box-shadow: 0 8px 0 rgba(0,0,0,.18), 0 18px 28px rgba(0,0,0,.30), 0 32px 48px rgba(0,0,0,.18), inset 0 2px 0 rgba(255,255,255,.42), inset 0 -3px 0 rgba(0,0,0,.12) !important;
-  transition: transform .28s cubic-bezier(.2,.8,.2,1), box-shadow .28s ease, filter .28s ease;
-  filter: drop-shadow(0 8px 8px rgba(0,0,0,.13));
-}
-body.salary-3d-mode .card:hover:not(.sticky-control-panel),
-body.salary-3d-mode .calendar-card:hover,
-body.salary-3d-mode .chart-container:hover,
-body.salary-3d-mode .chart-card:hover,
-body.salary-3d-mode .report-card:hover {
-  transform: translateY(-9px) translateZ(24px) rotateX(4deg) rotateY(-1deg) scale(1.008);
-  box-shadow: 0 12px 0 rgba(0,0,0,.20), 0 26px 38px rgba(0,0,0,.34), 0 44px 58px rgba(0,0,0,.20), inset 0 2px 0 rgba(255,255,255,.5) !important;
-  filter: saturate(1.12) brightness(1.035);
-}
-body.salary-3d-mode .card-header,
-body.salary-3d-mode .card-title,
-body.salary-3d-mode .section-title { text-shadow: 0 2px 0 rgba(0,0,0,.18), 0 5px 8px rgba(0,0,0,.20); }
-body.salary-3d-mode table { transform: translateZ(8px); transform-style: preserve-3d; border-collapse: separate !important; border-spacing: 3px !important; }
-body.salary-3d-mode th {
-  transform: translateZ(7px);
-  border-radius: 9px;
-  box-shadow: 0 4px 0 rgba(0,0,0,.20), 0 7px 10px rgba(0,0,0,.16), inset 0 2px 0 rgba(255,255,255,.38) !important;
-}
-body.salary-3d-mode td {
-  transform: translateZ(3px);
-  border-radius: 8px;
-  box-shadow: 0 4px 0 rgba(0,0,0,.18), 0 7px 10px rgba(0,0,0,.14), inset 0 2px 0 rgba(255,255,255,.24) !important;
-  transition: transform .2s ease, box-shadow .2s ease, filter .2s ease;
-}
-body.salary-3d-mode td:hover {
-  transform: translateY(-4px) translateZ(16px) rotateX(3deg) scale(1.025);
-  box-shadow: 0 7px 0 rgba(0,0,0,.22), 0 12px 16px rgba(0,0,0,.22), inset 0 2px 0 rgba(255,255,255,.4) !important;
-  filter: brightness(1.08);
-}
-body.salary-3d-mode canvas,
-body.salary-3d-mode svg,
-body.salary-3d-mode .chart-dark,
-body.salary-3d-mode .chart-light,
-body.salary-3d-mode [id*="chart" i],
-body.salary-3d-mode [class*="chart" i] {
-  transform: translateZ(12px);
-  transform-style: preserve-3d;
-  filter: drop-shadow(0 8px 5px rgba(0,0,0,.26)) drop-shadow(0 16px 12px rgba(0,0,0,.12));
-}
-body.salary-3d-mode .btn,
-body.salary-3d-mode button,
-body.salary-3d-mode .form-control,
-body.salary-3d-mode .form-select {
-  transform: translateZ(5px);
-  border: 1px solid rgba(255,255,255,.25);
-  box-shadow: 0 5px 0 rgba(0,0,0,.22), 0 9px 14px rgba(0,0,0,.18), inset 0 1px 0 rgba(255,255,255,.30) !important;
-  transition: transform .18s ease, box-shadow .18s ease;
-}
-body.salary-3d-mode .btn:active,
-body.salary-3d-mode button:active { transform: translateY(3px) translateZ(2px); box-shadow: 0 2px 0 rgba(0,0,0,.22), 0 4px 7px rgba(0,0,0,.16) !important; }
-@media (prefers-reduced-motion: reduce) {
-  body.salary-3d-mode *, body.salary-3d-mode *::before, body.salary-3d-mode *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
-}
-/* 3D mode: keep large Cargo/CMHK panels seated in the page instead of
-   lifting the whole panel above nearby controls. Retain their glass frame,
-   subtle depth and all other 3D effects (buttons, charts and table cells). */
-body.salary-3d-mode .card,
-body.salary-3d-mode .calendar-card,
-body.salary-3d-mode .liquid-glass-card,
-body.salary-3d-mode .chart-container,
-body.salary-3d-mode .chart-card,
-body.salary-3d-mode .report-card,
-body.salary-3d-mode .table-responsive {
-  transform: none !important;
-  transform-style: flat !important;
-  box-shadow: 0 2px 8px rgba(0,0,0,.16), 0 5px 14px rgba(0,0,0,.10),
-              inset 0 1px 0 rgba(255,255,255,.32) !important;
-  filter: none !important;
-}
-body.salary-3d-mode .card:hover:not(.sticky-control-panel),
-body.salary-3d-mode .calendar-card:hover,
-body.salary-3d-mode .chart-container:hover,
-body.salary-3d-mode .chart-card:hover,
-body.salary-3d-mode .report-card:hover {
-  transform: none !important;
-  box-shadow: 0 3px 10px rgba(0,0,0,.18), 0 6px 16px rgba(0,0,0,.12),
-              inset 0 1px 0 rgba(255,255,255,.36) !important;
-  filter: brightness(1.02) !important;
-}
-</style>
+</head>
+<body class="theme-cyberpunk">
 <script>
-(function(){
-  function set3DMode(enabled){ document.body.classList.toggle('salary-3d-mode', !!enabled); }
-  window.addEventListener('message', function(event){
-    if(event.data && event.data.type === 'salary-tool-3d-mode') set3DMode(event.data.enabled);
-  });
-  try { set3DMode(localStorage.getItem('salary_tool_3d_mode') === 'on'); } catch(e) {}
-  window.parent.postMessage({type:'salary-tool-3d-mode-ready'}, '*');
+(function () {
+  function csrfToken() {
+    var match = document.cookie.match(/(?:^|; )csrf_token=([^;]*)/);
+    return match ? decodeURIComponent(match[1]) : '';
+  }
+  function inject(form) {
+    if (!form || String(form.method || '').toLowerCase() !== 'post') return;
+    var token = csrfToken();
+    if (!token) return;
+    var input = form.querySelector('input[name="csrf_token"]');
+    if (!input) {
+      input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = 'csrf_token';
+      form.appendChild(input);
+    }
+    input.value = token;
+  }
+  function injectAll(root) {
+    (root || document).querySelectorAll('form[method="POST"], form[method="post"]').forEach(inject);
+  }
+  window.jobInjectCsrf = inject;
+  document.addEventListener('submit', function (event) { inject(event.target); }, true);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { injectAll(document); });
+  else injectAll(document);
+  new MutationObserver(function () { injectAll(document); }).observe(document.documentElement, {childList: true, subtree: true});
 })();
 </script>
-</head>
-<body class="{{ session.get('theme', 'dark-mode') }}">
+{% if request.args.get('exported') in ('jpg', 'excel', 'pdf') %}
+<script>
+if (window.parent !== window) window.parent.postMessage({type:'salary-tool-open-files'}, window.location.origin);
+const exportLocation = new URL(window.location.href);
+exportLocation.searchParams.delete('exported');
+history.replaceState(null, '', exportLocation.href);
+</script>
+{% endif %}
 
     <details class="top-console" id="consoleDetails">
         <summary style="cursor: pointer; position: relative; font-weight: bold; font-size: 14px; display: flex; justify-content: space-between; align-items: center; outline: none; min-height: 26px; line-height: 26px;">
             <div style="display: flex; align-items: center; gap: 4px;" onclick="event.stopPropagation()"></div>
-            <span style="position: absolute; left: 50%; transform: translateX(-50%); display: flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;">⚙️ CMHK <span>▼</span></span>
+            <span style="position: absolute; left: 50%; transform: translateX(-50%); display: flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;">⚙️{{ work_title }} <span>▼</span></span>
         </summary>
         <div style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(200, 230, 201, 0.6);">
             <div style="margin-bottom: 6px;">
@@ -724,29 +1657,40 @@ body.salary-3d-mode .report-card:hover {
             </div>
             {% endif %}
 
-            {% if flash_success %}
-            <div style="background: rgba(76, 175, 80, 0.2); border: 1px solid #4caf50; color: #4caf50; padding: 4px 8px; border-radius: 6px; font-size: 12px; margin: 4px 0; font-weight: bold;">
-                {{ flash_success }}
-            </div>
-            {% endif %}
 
             <div>
                 {% if mode == 'add' %}
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                <form method="POST" action="{{ url_for('add_record') }}" style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 0;">
+                <form method="POST" action="{{ url_for('add_record') }}" style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <span style="font-size:12px;">日期:</span><input type="date" name="date" value="{{ selected_date or today_str }}" required>
-                    <span style="font-size:12px;">備註:</span><span><select name="note_type" id="add_note_type" onchange="toggleCmhkCustomNote('add')" style="width:85px;"><option value="null" selected>null</option><option value="Paid">Paid</option><option value="Off">Off</option><option value="other">other</option></select><input type="text" name="custom_note" id="add_custom_note" placeholder="自訂備註" style="display:none;width:100px;margin-top:3px;"></span>
-                    <span style="font-size:12px;">工時:</span><input type="number" name="hours" value="8" style="width: 50px;" min="0">
-                    <span style="font-size:12px;">時薪:</span><input type="number" name="rate" value="125" style="width: 50px;" min="0">
+                    <span style="font-size:12px;">備註:</span><span><select name="note_type" id="add_note_type" onchange="toggleJobCustomNote('add')" style="width:85px;"><option value="null" selected>null</option><option value="Paid">Paid</option><option value="Off">Off</option><option value="other">other</option></select><input type="text" name="custom_note" id="add_custom_note" placeholder="自訂備註" style="display:none;width:100px;margin-top:3px;"></span>
+                    <span style="font-size:12px;">工時:</span><input type="number" step="any" name="hours" value="8" style="width: 50px;" min="0">
+                    <span style="font-size:12px;">時薪:</span><input type="number" step="any" name="rate" value="125" style="width: 50px;" min="0">
+                    <button type="button" id="add_special_work_button" onclick="showJobSpecialWorkTime('add')" style="padding:4px 8px;">⏰ 新增特別返工時間</button>
+                    <span id="add_special_work_fields" style="display:none;align-items:center;gap:4px;flex-wrap:wrap;">
+                        <input type="hidden" name="special_work_action" id="add_special_work_action" value="">
+                        <span style="font-size:12px;">特別返工開始:</span><input type="time" name="special_work_start" id="add_special_work_start" value="09:00">
+                        <span style="font-size:12px;">特別返工結束:</span><input type="time" name="special_work_end" id="add_special_work_end" value="17:00">
+                        <span style="font-size:12px;">鬧鐘提早2小時</span>
+                        <button type="button" onclick="removeJobSpecialWorkTime('add')" style="padding:3px 6px;">移除特別返工時間</button>
+                    </span>
                     <button type="submit" class="btn-success" style="padding:4px 8px;">確認新增</button>
                 </form>
                 </div>
                 {% elif mode == 'copy' %}
                 {% if data %}
-                <form method="POST" action="{{ url_for('copy_record') }}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0;">
-                    <span style="font-size:12px;">📋 複製原有日期:</span><select name="source_date" required style="max-width:190px;">{% for item in data|sort(attribute='date', reverse=True) %}<option value="{{ item.date }}" {% if selected_date == item.date %}selected{% endif %}>{{ item.date }}｜{{ item.hours }}h｜{{ item.note }}</option>{% endfor %}</select>
-                    <span style="font-size:12px;">開始日期:</span><input type="date" name="target_start" value="{{ today_str }}" required>
-                    <span style="font-size:12px;">結束日期（單日可留空）:</span><input type="date" name="target_end">
+                <form method="POST" action="{{ url_for('copy_record') }}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <span style="font-size:12px;">📋 複製原有日期:</span><select name="source_date" required style="max-width:190px;">{% for item in data|sort(attribute='date', reverse=True) %}<option value="{{ item.date }}" {% if selected_date == item.date %}selected{% endif %}>{{ item.date }}｜{{ item.hours }}h｜{{ item.note }}{% if item.special_work_time %}｜⏰{{ item.special_work_time.start }}-{{ item.special_work_time.end }}{% endif %}</option>{% endfor %}</select>
+                    <span style="font-size:12px;">開始日期:</span><input type="date" name="target_start" value="{{ request.args.get('target_start') or today_str }}" required>
+                    <span style="font-size:12px;">結束日期（單日可留空）:</span><input type="date" name="target_end" value="{{ request.args.get('target_end', '') }}">
+                    <button type="button" id="copy_special_work_button" onclick="showJobSpecialWorkTime('copy')" style="padding:4px 8px;">⏰ 新增特別返工時間</button>
+                    <span id="copy_special_work_fields" style="display:none;align-items:center;gap:4px;flex-wrap:wrap;">
+                        <input type="hidden" name="special_work_action" id="copy_special_work_action" value="preserve">
+                        <span style="font-size:12px;">特別返工開始:</span><input type="time" name="special_work_start" id="copy_special_work_start" value="09:00">
+                        <span style="font-size:12px;">特別返工結束:</span><input type="time" name="special_work_end" id="copy_special_work_end" value="17:00">
+                        <span style="font-size:12px;">鬧鐘提早2小時</span>
+                        <button type="button" onclick="removeJobSpecialWorkTime('copy')" style="padding:3px 6px;">移除特別返工時間</button>
+                    </span>
                     <button type="submit" class="btn-success" style="padding:4px 8px;">📋 批量複製</button>
                 </form>
                 {% else %}
@@ -766,15 +1710,23 @@ body.salary-3d-mode .report-card:hover {
                         </select>
                     </form>
                     {% if edit_item %}
-                    <form method="POST" action="{{ url_for('update_record') }}" style="margin:0; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                        <input type="hidden" name="idx" value="{{ selected_edit_idx }}">
+                    <form method="POST" action="{{ url_for('update_record') }}" style="margin:0; display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="idx" value="{{ selected_edit_idx }}"><input type="hidden" name="original_date" value="{{ edit_item.date }}"><input type="hidden" name="confirm_delete" id="edit_confirm_delete" value="">
                         <input type="date" name="date" value="{{ edit_item.date }}" required style="width: 110px;">
                         {% set edit_note_lower = edit_item.note|string|lower %}
-                        <span><select name="note_type" id="edit_note_type" onchange="toggleCmhkCustomNote('edit')" style="width:85px;">{% if edit_note_lower == 'null' %}<option value="null" selected>null</option>{% else %}<option value="null">null</option>{% endif %}{% if edit_note_lower == 'paid' %}<option value="Paid" selected>Paid</option>{% else %}<option value="Paid">Paid</option>{% endif %}{% if edit_note_lower == 'off' %}<option value="Off" selected>Off</option>{% else %}<option value="Off">Off</option>{% endif %}<option value="other" {% if edit_note_lower not in ['null','paid','off'] %}selected{% endif %}>other</option></select><input type="text" name="custom_note" id="edit_custom_note" value="{% if edit_note_lower not in ['null','paid','off'] %}{{ edit_item.note }}{% endif %}" placeholder="自訂備註" style="{% if edit_note_lower in ['null','paid','off'] %}display:none;{% endif %}width:100px;margin-top:3px;"></span>
-                        <input type="number" name="hours" value="{{ edit_item.hours }}" style="width: 45px;" min="0">
-                        <input type="number" name="rate" value="{{ edit_item.rate }}" style="width: 45px;" min="0">
+                        <span><select name="note_type" id="edit_note_type" onchange="toggleJobCustomNote('edit')" style="width:85px;">{% if edit_note_lower == 'null' %}<option value="null" selected>null</option>{% else %}<option value="null">null</option>{% endif %}{% if edit_note_lower == 'paid' %}<option value="Paid" selected>Paid</option>{% else %}<option value="Paid">Paid</option>{% endif %}{% if edit_note_lower == 'off' %}<option value="Off" selected>Off</option>{% else %}<option value="Off">Off</option>{% endif %}<option value="other" {% if edit_note_lower not in ['null','paid','off'] %}selected{% endif %}>other</option></select><input type="text" name="custom_note" id="edit_custom_note" value="{% if edit_note_lower not in ['null','paid','off'] %}{{ edit_item.note }}{% endif %}" placeholder="自訂備註" style="{% if edit_note_lower in ['null','paid','off'] %}display:none;{% endif %}width:100px;margin-top:3px;"></span>
+                        <input type="number" step="any" name="hours" value="{{ edit_item.hours }}" style="width: 45px;" min="0">
+                        <input type="number" step="any" name="rate" value="{{ edit_item.rate }}" style="width: 45px;" min="0">
+                        <button type="button" id="edit_special_work_button" onclick="showJobSpecialWorkTime('edit')" style="padding:3px 6px;{% if edit_item.special_work_time %}display:none;{% endif %}">⏰ 新增特別返工時間</button>
+                        <span id="edit_special_work_fields" style="{% if edit_item.special_work_time %}display:inline-flex;{% else %}display:none;{% endif %}align-items:center;gap:4px;flex-wrap:wrap;">
+                            <input type="hidden" name="special_work_action" id="edit_special_work_action" value="{% if edit_item.special_work_time %}add{% endif %}">
+                            <span style="font-size:12px;">特別返工開始:</span><input type="time" name="special_work_start" id="edit_special_work_start" value="{{ edit_item.special_work_time.start if edit_item.special_work_time else '09:00' }}">
+                            <span style="font-size:12px;">特別返工結束:</span><input type="time" name="special_work_end" id="edit_special_work_end" value="{{ edit_item.special_work_time.end if edit_item.special_work_time else '17:00' }}">
+                            <span style="font-size:12px;">鬧鐘提早2小時</span>
+                            <button type="button" onclick="removeJobSpecialWorkTime('edit')" style="padding:3px 6px;">移除特別返工時間</button>
+                        </span>
                         <button type="submit" name="action" value="update" class="btn-success" style="padding:3px 6px;">更新</button>
-                        <button type="submit" name="action" value="delete" class="btn-danger" style="padding:3px 6px;">刪除</button>
+                        <button type="submit" name="action" value="delete" class="btn-danger" style="padding:3px 6px;" onclick="return confirmJobDelete(this.form)">刪除</button>
                     </form>
                     {% endif %}
                 </div>
@@ -783,7 +1735,7 @@ body.salary-3d-mode .report-card:hover {
         </div>
     </details>
 
-    <div id="cmhkDayPopup" role="dialog" aria-label="日曆日期操作">
+    <div id="jobDayPopup" role="dialog" aria-label="日曆日期操作">
         <button type="button" data-action="add" title="新增" aria-label="新增">➕</button>
         <button type="button" data-action="copy" title="複製" aria-label="複製">📋</button>
         <button type="button" data-action="edit" title="修改" aria-label="修改">✏️</button>
@@ -791,20 +1743,40 @@ body.salary-3d-mode .report-card:hover {
     </div>
 
     <script>
-        (function handleCalendarDeleteRequest() {
-            const params = new URLSearchParams(window.location.search);
-            if (params.get('confirm_delete') !== '1') return;
-            const form = document.querySelector('form[action*="/update"]');
-            if (!form) return;
-            const action = document.createElement('input');
-            action.type = 'hidden';
-            action.name = 'action';
-            action.value = 'delete';
-            form.appendChild(action);
-            form.requestSubmit();
-        })();
+        function confirmJobDelete(form) {
+            if (!window.confirm('確定刪除？')) return false;
+            var field = form.querySelector('input[name="confirm_delete"]');
+            if (field) field.value = '1';
+            return true;
+        }
 
-        function toggleCmhkCustomNote(which) {
+        function showJobSpecialWorkTime(which) {
+            var fields = document.getElementById(which + '_special_work_fields');
+            var action = document.getElementById(which + '_special_work_action');
+            var button = document.getElementById(which + '_special_work_button');
+            var start = document.getElementById(which + '_special_work_start');
+            var end = document.getElementById(which + '_special_work_end');
+            if (!fields || !action) return;
+            action.value = 'add';
+            fields.style.display = 'inline-flex';
+            if (button) button.style.display = 'none';
+            if (start) { start.required = true; start.focus(); }
+            if (end) end.required = true;
+        }
+        function removeJobSpecialWorkTime(which) {
+            var fields = document.getElementById(which + '_special_work_fields');
+            var action = document.getElementById(which + '_special_work_action');
+            var button = document.getElementById(which + '_special_work_button');
+            var start = document.getElementById(which + '_special_work_start');
+            var end = document.getElementById(which + '_special_work_end');
+            if (!fields || !action) return;
+            action.value = which === 'add' ? '' : 'remove';
+            fields.style.display = 'none';
+            if (button) button.style.display = '';
+            if (start) start.required = false;
+            if (end) end.required = false;
+        }
+        function toggleJobCustomNote(which) {
             var select = document.getElementById(which === 'add' ? 'add_note_type' : 'edit_note_type');
             var input = document.getElementById(which === 'add' ? 'add_custom_note' : 'edit_custom_note');
             if (!select || !input) return;
@@ -812,9 +1784,20 @@ body.salary-3d-mode .report-card:hover {
             input.required = select.value === 'other';
         }
         (function initCalendarDayActions() {
-            const popup = document.getElementById('cmhkDayPopup');
+            const popup = document.getElementById('jobDayPopup');
             if (!popup) return;
+            document.body.appendChild(popup);
             let activeCell = null;
+            function positionPopup(cell) {
+                const rect = cell.getBoundingClientRect();
+                popup.style.display = 'flex';
+                const width = popup.offsetWidth || 190, height = popup.offsetHeight || 55;
+                const viewLeft = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), Math.max(8, window.innerWidth - width - 8));
+                let top = rect.bottom + window.scrollY + 6;
+                if (rect.bottom + 6 + height > window.innerHeight - 8 && rect.top - height - 6 >= 8) top = rect.top + window.scrollY - height - 6;
+                popup.style.left = (viewLeft + window.scrollX) + 'px';
+                popup.style.top = top + 'px';
+            }
             function hidePopup() { popup.style.display = 'none'; activeCell = null; }
             function showPopup(cell) {
                 activeCell = cell;
@@ -827,13 +1810,7 @@ body.salary-3d-mode .report-card:hover {
                     button.hidden = !shouldShow;
                     button.style.display = shouldShow ? 'inline-flex' : 'none';
                 });
-                const rect = cell.getBoundingClientRect();
-                popup.style.display = 'flex';
-                const width = popup.offsetWidth || 190, height = popup.offsetHeight || 55;
-                const left = Math.min(Math.max(8, rect.left + rect.width / 2 - width / 2), window.innerWidth - width - 8);
-                let top = rect.bottom + 6;
-                if (top + height > window.innerHeight - 8) top = rect.top - height - 6;
-                popup.style.left = left + 'px'; popup.style.top = Math.max(8, top) + 'px';
+                positionPopup(cell);
             }
             // Event delegation is required because this script is rendered
             // before the calendar tables later in the HTML document.
@@ -861,20 +1838,36 @@ body.salary-3d-mode .report-card:hover {
                 else if (action === 'copy') { params.set('mode','copy'); params.set('selected_date',date); }
                 else {
                     if (!recordIndex) { hidePopup(); return; }
+                    if (action === 'delete') {
+                        hidePopup();
+                        if (!window.confirm('確定刪除？')) return;
+                        try { sessionStorage.setItem('jobPanelRestore', JSON.stringify({scrollY: window.scrollY})); } catch (e) {}
+                        const deleteForm = document.createElement('form');
+                        deleteForm.method = 'POST';
+                        deleteForm.action = window.location.pathname.endsWith('/') ? window.location.pathname + 'update' : window.location.pathname + '/update';
+                        [['idx', recordIndex], ['original_date', date], ['action', 'delete'], ['confirm_delete', '1']].forEach(function (pair) {
+                            const input = document.createElement('input');
+                            input.type = 'hidden'; input.name = pair[0]; input.value = pair[1];
+                            deleteForm.appendChild(input);
+                        });
+                        document.body.appendChild(deleteForm);
+                        if (window.jobInjectCsrf) window.jobInjectCsrf(deleteForm);
+                        deleteForm.requestSubmit();
+                        return;
+                    }
                     params.set('mode','edit'); params.set('edit_idx',recordIndex); params.set('selected_date',date);
-                    if (action === 'delete') params.set('confirm_delete','1');
                 }
                 window.location.href = window.location.pathname + '?' + params.toString();
             });
             document.addEventListener('click', event => {
                 if (!popup.contains(event.target) && !event.target.closest('.calendar-day-cell')) hidePopup();
             });
-            window.addEventListener('resize',hidePopup); window.addEventListener('scroll',hidePopup,true);
+            window.addEventListener('resize', () => { if (activeCell && popup.style.display !== 'none') positionPopup(activeCell); });
         })();
 
         const consoleDetails = document.getElementById('consoleDetails');
         if (consoleDetails) {
-            const savedState = localStorage.getItem('cmhk_console_open');
+            const savedState = localStorage.getItem('job_console_open');
             const hasCalendarAction = new URLSearchParams(window.location.search).has('selected_date');
             if (hasCalendarAction || savedState === 'true') {
                 consoleDetails.open = true;
@@ -894,9 +1887,22 @@ body.salary-3d-mode .report-card:hover {
             window.addEventListener('resize', updatePadding);
 
             consoleDetails.addEventListener('toggle', function() {
-                localStorage.setItem('cmhk_console_open', consoleDetails.open);
+                localStorage.setItem('job_console_open', consoleDetails.open);
                 updatePadding();
             });
+            consoleDetails.querySelectorAll('form[method="POST"]').forEach(function (form) {
+                form.addEventListener('submit', function () {
+                    try { sessionStorage.setItem('jobPanelRestore', JSON.stringify({scrollY: window.scrollY})); } catch (e) {}
+                });
+            });
+            try {
+                const savedPanel = sessionStorage.getItem('jobPanelRestore');
+                if (savedPanel) {
+                    sessionStorage.removeItem('jobPanelRestore');
+                    const panelState = JSON.parse(savedPanel);
+                    requestAnimationFrame(function () { window.scrollTo(0, Number(panelState.scrollY) || 0); });
+                }
+            } catch (e) {}
         }
     </script>
 
@@ -904,17 +1910,17 @@ body.salary-3d-mode .report-card:hover {
         <div class="grid-2">
             <div>
                 <div class="card calendar-card">
-                    <div class="calendar-heading"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="cmhk-home-title">📶CMHK<span class="cmhk-title-mobile-hide">📡</span></span>{% set speech_month = recent_calendar_months.get(current_ym, {}) %}<button type="button" id="cmhkMonthlySpeechBtn" style="width:38px;height:38px;font-size:1.15rem;padding:0;border-radius:50%;cursor:pointer;" title="讀出本月薪資摘要" aria-label="讀出本月薪資摘要" data-hours="{{ speech_month.get('hours', 0) }}" data-month-pay="{{ speech_month.get('total_pay', 0) }}" data-total="{{ total_sum }}">🔊</button><button type="button" id="cmhkMonthlySpeechStopBtn" hidden style="width:38px;height:38px;font-size:1.15rem;padding:0;border-radius:50%;cursor:pointer;background:#fff1f1;color:#b91c1c;border:1px solid #ef4444;" title="停止朗讀" aria-label="停止朗讀">⏹️</button></span><span class="income-total">總金💰 <span style="font-family:monospace;">$ {{ "{:,}".format(total_sum) }} HKD</span></span></div>
+                    <div class="calendar-heading"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="job-home-title">{{ work_title }}</span>{% set speech_month = recent_calendar_months.get(current_ym, {}) %}<button type="button" id="jobMonthlySpeechBtn" style="width:38px;height:38px;font-size:1.15rem;padding:0;border-radius:50%;cursor:pointer;" title="讀出本月薪資摘要" aria-label="讀出本月薪資摘要" data-hours="{{ speech_month.get('hours', 0) }}" data-month-pay="{{ speech_month.get('total_pay', 0) }}" data-total="{{ total_sum }}">🔊</button><button type="button" id="jobMonthlySpeechStopBtn" hidden style="width:38px;height:38px;font-size:1.15rem;padding:0;border-radius:50%;cursor:pointer;background:#fff1f1;color:#b91c1c;border:1px solid #ef4444;" title="停止朗讀" aria-label="停止朗讀">⏹️</button></span><span class="income-total">總金💰 <span style="font-family:monospace;">$ {{ "{:,}".format(total_sum) }} HKD</span></span></div>
                     {% for m, info in recent_calendar_months.items() %}
                         <h4 style="margin: 10px 0 5px 0; font-size: 14px;">📅 【{{ m }}】總工時：<code>{{ info.hours }}h</code> | 月收入：<code>$ {{ info.total_pay }}</code></h4>
-                        <div style="overflow-x: auto;">
+                        <div class="job-calendar-responsive">
                             <table>
                                 <tr><th>日</th><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th></tr>
                                 {% for week in info.cal %}
                                     <tr>
                                         {% for d in week %}
                                             {% if d == 0 %}
-                                                <td style="background:transparent;"></td>
+                                                <td class="calendar-empty-cell" aria-hidden="true"></td>
                                             {% else %}
                                                 {% set day_info = info.days.get(d) %}
                                                 {% set is_today = (m == current_ym and d == current_day) %}
@@ -925,14 +1931,10 @@ body.salary-3d-mode .report-card:hover {
                                                     {% elif day_info and day_info.pay > 0 %}background-color: #388E3C; color: #ffffff;
                                                     {% elif day_info and day_info.note == 'off' %}background-color: #4A2E2B; color: #E57373;{% endif %}
                                                     {% if is_today %}
-                                                        {% if session.get('theme') == 'light-mode' %}
-                                                            border: 2px solid #0056b3 !important; background-color: {% if day_info and day_info.note == 'paid' %}#FFD54F{% elif day_info and day_info.pay > 0 %}#2e7d32{% elif day_info and day_info.note == 'off' %}#5c3835{% else %}#cfe2ff{% endif %} !important;
-                                                        {% else %}
-                                                            border: 2px solid #38ef7d !important; box-shadow: inset 0 0 8px rgba(56, 239, 125, 0.6);
-                                                        {% endif %}
+                                                        border: 2px solid #38ef7d !important; box-shadow: inset 0 0 8px rgba(56, 239, 125, 0.6);
                                                     {% endif %}
                                                 ">
-                                                    <b style="{% if day_info and day_info.note == 'paid' %}color: {% if day_info.hours == 0 %}#ff0000{% else %}#0000ff{% endif %}; font-size: 15px;{% elif is_today %}{% if session.get('theme') == 'light-mode' %}color: #004085; font-size: 15px;{% else %}color: #38ef7d; font-size: 15px; text-shadow: 0 0 5px rgba(56, 239, 125, 0.8);{% endif %}{% endif %}">{{ d }}</b>
+                                                    <b style="{% if day_info and day_info.note == 'paid' %}color: {% if day_info.hours == 0 %}#ff0000{% else %}#0000ff{% endif %}; font-size: 15px;{% elif is_today %}color: #38ef7d; font-size: 15px; text-shadow: 0 0 5px rgba(56, 239, 125, 0.8);{% endif %}">{{ d }}</b>
                                                     {% if day_info and day_info.note == 'paid' %}
                                                         <br><span style="color:#000000; font-size:11px;">Paid</span>
                                                     {% elif day_info and day_info.pay > 0 %}
@@ -955,14 +1957,14 @@ body.salary-3d-mode .report-card:hover {
                             <div style="margin-top: 10px;">
                                 {% for m, info in older_calendar_months.items() %}
                                     <h4 style="margin: 15px 0 5px 0; font-size: 14px;">📅 【{{ m }}】總工時：<code>{{ info.hours }}h</code> | 月收入：<code>$ {{ info.total_pay }}</code></h4>
-                                    <div style="overflow-x: auto;">
+                                    <div class="job-calendar-responsive">
                                         <table>
                                             <tr><th>日</th><th>一</th><th>二</th><th>三</th><th>四</th><th>五</th><th>六</th></tr>
                                             {% for week in info.cal %}
                                                 <tr>
                                                     {% for d in week %}
                                                         {% if d == 0 %}
-                                                            <td style="background:transparent;"></td>
+                                                            <td class="calendar-empty-cell" aria-hidden="true"></td>
                                                         {% else %}
                                                             {% set day_info = info.days.get(d) %}
                                                             {% set is_today = (m == current_ym and d == current_day) %}
@@ -973,14 +1975,10 @@ body.salary-3d-mode .report-card:hover {
                                                                 {% elif day_info and day_info.pay > 0 %}background-color: #388E3C; color: #ffffff;
                                                                 {% elif day_info and day_info.note == 'off' %}background-color: #4A2E2B; color: #E57373;{% endif %}
                                                                 {% if is_today %}
-                                                                    {% if session.get('theme') == 'light-mode' %}
-                                                                        border: 2px solid #0056b3 !important; background-color: {% if day_info and day_info.note == 'paid' %}#FFD54F{% elif day_info and day_info.pay > 0 %}#2e7d32{% elif day_info and day_info.note == 'off' %}#5c3835{% else %}#cfe2ff{% endif %} !important;
-                                                                    {% else %}
-                                                                        border: 2px solid #38ef7d !important; box-shadow: inset 0 0 8px rgba(56, 239, 125, 0.6);
-                                                                    {% endif %}
+                                                                    border: 2px solid #38ef7d !important; box-shadow: inset 0 0 8px rgba(56, 239, 125, 0.6);
                                                                 {% endif %}
                                                             ">
-                                                                <b style="{% if day_info and day_info.note == 'paid' %}color: {% if day_info.hours == 0 %}#ff0000{% else %}#0000ff{% endif %}; font-size: 15px;{% elif is_today %}{% if session.get('theme') == 'light-mode' %}color: #004085; font-size: 15px;{% else %}color: #38ef7d; font-size: 15px; text-shadow: 0 0 5px rgba(56, 239, 125, 0.8);{% endif %}{% endif %}">{{ d }}</b>
+                                                                <b style="{% if day_info and day_info.note == 'paid' %}color: {% if day_info.hours == 0 %}#ff0000{% else %}#0000ff{% endif %}; font-size: 15px;{% elif is_today %}color: #38ef7d; font-size: 15px; text-shadow: 0 0 5px rgba(56, 239, 125, 0.8);{% endif %}">{{ d }}</b>
                                                                 {% if day_info and day_info.note == 'paid' %}
                                                                     <br><span style="color:#000000; font-size:11px;">Paid</span>
                                                                 {% elif day_info and day_info.pay > 0 %}
@@ -1042,17 +2040,38 @@ body.salary-3d-mode .report-card:hover {
                                 {% if data %}
                                     <div style="display:flex; flex-direction:column; gap:8px; width:100%;">
                                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                                            <a href="{{ url_for('download', file_type='excel', period='current') }}" class="btn-success" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px;">🟢 Excel｜匯出今期</a>
-                                            <a href="{{ url_for('download', file_type='excel', period='previous') }}" class="btn-success" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8;">🟢 Excel｜匯出上一期</a>
+                                            <form method="POST" action="{{ url_for('download', file_type='excel') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="current"><button type="submit" class="btn-success" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; border:0;cursor:pointer;font-family:inherit;">🟢 Excel｜匯出今期</button></form>
+                                            <form method="POST" action="{{ url_for('download', file_type='excel') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="previous"><button type="submit" class="btn-success" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8; border:0;cursor:pointer;font-family:inherit;">🟢 Excel｜匯出上一期</button></form>
                                         </div>
                                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                                            <a href="{{ url_for('download', file_type='pdf', period='current') }}" class="btn-danger" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px;">🔴 PDF｜匯出今期</a>
-                                            <a href="{{ url_for('download', file_type='pdf', period='previous') }}" class="btn-danger" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8;">🔴 PDF｜匯出上一期</a>
+                                            <form method="POST" action="{{ url_for('download', file_type='pdf') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="current"><button type="submit" class="btn-danger" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; border:0;cursor:pointer;font-family:inherit;">🔴 PDF｜匯出今期</button></form>
+                                            <form method="POST" action="{{ url_for('download', file_type='pdf') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="previous"><button type="submit" class="btn-danger" style="padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8; border:0;cursor:pointer;font-family:inherit;">🔴 PDF｜匯出上一期</button></form>
                                         </div>
                                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                                            <a href="{{ url_for('download', file_type='jpg', period='current') }}" style="background:#81c784; color:white; padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px;" class="btn-info">🔵 JPG｜匯出今期</a>
-                                            <a href="{{ url_for('download', file_type='jpg', period='previous') }}" style="background:#81c784; color:white; padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8;" class="btn-info">🔵 JPG｜匯出上一期</a>
+                                            <form method="POST" action="{{ url_for('download', file_type='jpg') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="current"><button type="submit" style="background:#81c784; color:white; padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; border:0;cursor:pointer;font-family:inherit;" class="btn-info">🔵 JPG｜匯出今期</button></form>
+                                            <form method="POST" action="{{ url_for('download', file_type='jpg') }}" style="display:inline;margin:0;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="period" value="previous"><button type="submit" style="background:#81c784; color:white; padding:6px 10px; text-decoration:none; border-radius:4px; font-size:13px; opacity:.8; border:0;cursor:pointer;font-family:inherit;" class="btn-info">🔵 JPG｜匯出上一期</button></form>
                                         </div>
+                                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                            <button type="button" onclick="copyCalendarSyncUrl(this)" style="background:#4fc3f7; color:#06324a; border:0; padding:6px 10px; border-radius:4px; font-size:13px; cursor:pointer;">📅 同步返工日去日曆 App（只顯示返工日）</button>
+                                        </div>
+                                        <script>
+                                        function copyCalendarSyncUrl(btn) {
+                                            var url = new URL('calendar.ics?token={{ calendar_feed_token() }}', window.location.href).href;
+                                            var lang = document.documentElement.lang || 'zh-Hant';
+                                            var msgs = {
+                                                'en': {done: '✅ Subscription URL copied — paste it into your calendar app to add the subscribed calendar', prompt: 'Copy this subscription URL and paste it into your calendar app:', missing: 'Calendar sync is not configured yet (independent calendar secret missing).'},
+                                                'th': {done: '✅ คัดลอก URL สำหรับสมัครสมาชิกแล้ว วางในแอปปฏิทินเพื่อเพิ่มปฏิทินที่สมัครสมาชิก', prompt: 'คัดลอก URL นี้แล้ววางในแอปปฏิทิน:', missing: 'ยังไม่ได้ตั้งค่าการซิงค์ปฏิทิน (ไม่มีรหัสลับปฏิทินแยก)'}
+                                            };
+                                            var m = msgs[lang] || {done: '✅ 已複製訂閱網址，貼去日曆 App 加入訂閱日曆', prompt: '複製呢條訂閱網址，貼去日曆 App：', missing: '日曆同步未設定（未設定獨立 calendar secret）。'};
+                                            if (url.indexOf('token=v1.') === -1) { btn.textContent = m.missing; return; }
+                                            function done() { btn.textContent = m.done; }
+                                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                                navigator.clipboard.writeText(url).then(done, function () { window.prompt(m.prompt, url); });
+                                            } else {
+                                                window.prompt(m.prompt, url);
+                                            }
+                                        }
+                                        </script>
                                     </div>
                                 {% else %}
                                     <p style="opacity:0.6; font-size:13px; margin:5px 0 0 0;">目前無資料可供匯出。</p>
@@ -1088,8 +2107,8 @@ body.salary-3d-mode .report-card:hover {
     <p style="opacity: 0.7; margin: 4px 0 0 0; font-size: 12px;">Copyright &copy; 2026 คาร์ลอส. All Rights Reserved. | 系統時間: {{ today_str }}</p>
 <script>
 (function () {
-  const btn = document.getElementById('cmhkMonthlySpeechBtn');
-  const stopBtn = document.getElementById('cmhkMonthlySpeechStopBtn');
+  const btn = document.getElementById('jobMonthlySpeechBtn');
+  const stopBtn = document.getElementById('jobMonthlySpeechStopBtn');
   if (!btn || !stopBtn) return;
   function setSpeaking(isSpeaking) { stopBtn.hidden = !isSpeaking; }
   stopBtn.addEventListener('click', function () {
@@ -1134,6 +2153,7 @@ body.salary-3d-mode .report-card:hover {
       utterance.lang = voice ? (voice.lang || voiceLang) : voiceLang;
       if (voice) utterance.voice = voice;
       utterance.rate = 0.9;
+      utterance.volume = 1.0;
       utterance.onstart = function () { setSpeaking(true); };
       utterance.onend = function () { setSpeaking(false); };
       utterance.onerror = function (event) {
@@ -1150,18 +2170,22 @@ body.salary-3d-mode .report-card:hover {
 <script>
 (async function(){
  const maps={
- en:{'新增':'Add','修改':'Edit','刪除':'Delete','複製':'Copy','儲存':'Save','取消':'Cancel','搜尋':'Search','清除':'Clear','完成':'Completed','未完成':'Incomplete','Paid':'Paid','休息':'Off','其他':'Other','工時':'Hours','時薪':'Hourly rate','收入':'Income','總收入':'Total income','本月':'This month','上月':'Last month','今日':'Today','日期':'Date','備註':'Notes','選擇月份':'Select month','匯出':'Export','下載':'Download','服務統計':'Service statistics','圖表':'Charts','夜間模式':'Dark mode','日間模式':'Light mode','確定':'Confirm','返回':'Back','複製到日期':'Copy to date','開始日期':'Start date','結束日期':'End date','月份':'Month','年':'Year','月':'Month','日':'Day','時':'Hours','分鐘':'Minutes','新增記錄':'Add record','修改記錄':'Edit record','刪除記錄':'Delete record','選擇日期':'Select date','開始':'Start','結束':'End','上一月':'Previous month','下一月':'Next month','上一期':'Previous period','今期':'Current period','匯出今期':'Export current period','匯出上一期':'Export previous period','目前無資料可供匯出。':'No data available to export.','歷史以來總收入累計金額：':'All-time cumulative income:','系統時間：':'System time:','圖表載入失敗，請稍後再試':'Chart loading failed. Please try again later.','新增成功':'Added successfully','儲存成功':'Saved successfully','確定刪除？':'Are you sure you want to delete this?','備註（可選）':'Notes (optional)','自訂備註':'Custom note','Paid（已出糧）':'Paid','Off（休息）':'Off','其他（自訂）':'Other (custom)','複製記錄':'Copy records','單日':'Single day','日期範圍':'Date range','套用':'Apply','設定':'Settings','收入統計':'Income statistics','工作日':'Work days','總工時':'Total hours','平均工時':'Average hours','總額':'Total','金額':'Amount','操作':'Actions','狀態':'Status','全部':'All','載入中…':'Loading…','載入中...':'Loading...','週一':'Mon','週二':'Tue','週三':'Wed','週四':'Thu','週五':'Fri','週六':'Sat','週日':'Sun','月度工資日曆':'Monthly Salary Calendar','月收入':'Monthly income','總工時':'Total hours','每日工資':'Daily pay','當日薪資':'Daily pay','本期出糧週期明細':'Current pay-period details','本期出糧週期':'Current pay period','本期':'Current period','上一期':'Previous period','今期總工時':'Current period total hours','上一期總工時':'Previous period total hours','點擊展開':'Click to expand','展開所有以往月份的日曆':'Expand all previous monthly calendars','匯出薪資單':'Export payslip','匯出今期':'Export current period','匯出上一期':'Export previous period','半月工資表':'Semi-monthly salary report','工資管理系統':'Salary Management System','輸入自訂備註':'Enter custom note','自訂備註':'Custom note','確認新增':'Confirm add','批量複製':'Copy in bulk','複製原有日期':'Source date to copy','複製開始日期':'Copy start date','複製結束日期':'Copy end date','單日可留空':'Leave blank for a single day','選擇記錄':'Select record','最新在上':'Newest first','暫無記錄可供複製':'No records available to copy','本期尚無工作薪資記錄':'No salary records for this period','提示':'Tip','請先在頂部控制台新增第一筆資料':'Please add the first record in the top control panel','數據統計與圖表分析':'Statistics and chart analysis','查看圖表':'View charts','收起圖表':'Hide charts','正在載入圖表分析':'Loading chart analysis','展開':'Expand','目前無資料可供匯出':'No data available to export','成功新增記錄':'Record added successfully','找不到要複製的原有日期記錄':'Source record to copy was not found','請選擇有效的複製日期範圍':'Please select a valid copy date range','批量複製完成':'Bulk copy completed','記錄已刪除':'Record deleted','成功新增':'Added successfully','新增失敗':'Failed to add','不能重複新增相同日子的記錄':'A record already exists for this date','系統時間':'System time','歷史以來總收入累計金額':'All-time cumulative income','工資神器':'Salary Manager'},
- th:{'新增':'เพิ่ม','修改':'แก้ไข','刪除':'ลบ','複製':'คัดลอก','儲存':'บันทึก','取消':'ยกเลิก','搜尋':'ค้นหา','清除':'ล้าง','完成':'เสร็จแล้ว','未完成':'ยังไม่เสร็จ','Paid':'จ่ายแล้ว','休息':'หยุด','其他':'อื่นๆ','工時':'ชั่วโมงทำงาน','時薪':'ค่าจ้างต่อชั่วโมง','收入':'รายได้','總收入':'รายได้รวม','本月':'เดือนนี้','上月':'เดือนก่อน','今日':'วันนี้','日期':'วันที่','備註':'หมายเหตุ','選擇月份':'เลือกเดือน','匯出':'ส่งออก','下載':'ดาวน์โหลด','服務統計':'สถิติบริการ','圖表':'กราฟ','夜間模式':'โหมดกลางคืน','日間模式':'โหมดกลางวัน','確定':'ยืนยัน','返回':'กลับ','複製到日期':'คัดลอกไปยังวันที่','開始日期':'วันที่เริ่มต้น','結束日期':'วันที่สิ้นสุด','月份':'เดือน','年':'ปี','月':'เดือน','日':'วัน','新增記錄':'เพิ่มรายการ','修改記錄':'แก้ไขรายการ','刪除記錄':'ลบรายการ','選擇日期':'เลือกวันที่','開始':'เริ่มต้น','結束':'สิ้นสุด','上一月':'เดือนก่อน','下一月':'เดือนถัดไป','上一期':'งวดก่อน','今期':'งวดปัจจุบัน','匯出今期':'ส่งออกงวดปัจจุบัน','匯出上一期':'ส่งออกงวดก่อน','目前無資料可供匯出。':'ไม่มีข้อมูลสำหรับส่งออก','歷史以來總收入累計金額：':'รายได้สะสมทั้งหมด:','系統時間：':'เวลาระบบ:','圖表載入失敗，請稍後再試':'โหลดกราฟไม่สำเร็จ กรุณาลองอีกครั้ง','新增成功':'เพิ่มสำเร็จ','儲存成功':'บันทึกสำเร็จ','確定刪除？':'ยืนยันการลบหรือไม่?','備註（可選）':'หมายเหตุ (ไม่บังคับ)','自訂備註':'หมายเหตุที่กำหนดเอง','Paid（已出糧）':'จ่ายแล้ว','Off（休息）':'หยุด','其他（自訂）':'อื่นๆ (กำหนดเอง)','複製記錄':'คัดลอกรายการ','單日':'วันเดียว','日期範圍':'ช่วงวันที่','套用':'ใช้','設定':'ตั้งค่า','收入統計':'สถิติรายได้','工作日':'วันทำงาน','總工時':'ชั่วโมงรวม','平均工時':'ชั่วโมงเฉลี่ย','總額':'ยอดรวม','金額':'จำนวนเงิน','操作':'การดำเนินการ','狀態':'สถานะ','全部':'ทั้งหมด','載入中…':'กำลังโหลด…','載入中...':'กำลังโหลด...','週一':'จ.','週二':'อ.','週三':'พ.','週四':'พฤ.','週五':'ศ.','週六':'ส.','週日':'อา.','月度工資日曆':'ปฏิทินเงินเดือนรายเดือน','月收入':'รายได้ต่อเดือน','總工時':'ชั่วโมงรวม','每日工資':'ค่าจ้างรายวัน','當日薪資':'ค่าจ้างรายวัน','本期出糧週期明細':'รายละเอียดงวดจ่ายเงินปัจจุบัน','本期出糧週期':'งวดจ่ายเงินปัจจุบัน','本期':'งวดปัจจุบัน','上一期':'งวดก่อนหน้า','今期總工時':'ชั่วโมงรวมงวดปัจจุบัน','上一期總工時':'ชั่วโมงรวมงวดก่อนหน้า','點擊展開':'คลิกเพื่อขยาย','展開所有以往月份的日曆':'ขยายปฏิทินเดือนก่อนหน้าทั้งหมด','匯出薪資單':'ส่งออกสลิปเงินเดือน','匯出今期':'ส่งออกงวดปัจจุบัน','匯出上一期':'ส่งออกงวดก่อนหน้า','半月工資表':'รายงานเงินเดือนรายครึ่งเดือน','工資管理系統':'ระบบจัดการเงินเดือน','輸入自訂備註':'ป้อนหมายเหตุที่กำหนดเอง','自訂備註':'หมายเหตุที่กำหนดเอง','確認新增':'ยืนยันการเพิ่ม','批量複製':'คัดลอกหลายรายการ','複製原有日期':'วันที่ต้นทาง','複製開始日期':'วันที่เริ่มคัดลอก','複製結束日期':'วันที่สิ้นสุดการคัดลอก','單日可留空':'เว้นว่างได้หากเป็นวันเดียว','選擇記錄':'เลือกรายการ','最新在上':'รายการล่าสุดอยู่ด้านบน','暫無記錄可供複製':'ไม่มีรายการให้คัดลอก','本期尚無工作薪資記錄':'ไม่มีบันทึกค่าจ้างในงวดนี้','提示':'คำแนะนำ','請先在頂部控制台新增第一筆資料':'กรุณาเพิ่มรายการแรกที่แผงควบคุมด้านบน','數據統計與圖表分析':'สถิติและการวิเคราะห์กราฟ','查看圖表':'ดูกราฟ','收起圖表':'ซ่อนกราฟ','正在載入圖表分析':'กำลังโหลดการวิเคราะห์กราฟ','展開':'ขยาย','目前無資料可供匯出':'ไม่มีข้อมูลสำหรับส่งออก','成功新增記錄':'เพิ่มรายการสำเร็จ','找不到要複製的原有日期記錄':'ไม่พบรายการต้นทางที่จะคัดลอก','請選擇有效的複製日期範圍':'กรุณาเลือกช่วงวันที่คัดลอกที่ถูกต้อง','批量複製完成':'คัดลอกหลายรายการเสร็จแล้ว','記錄已刪除':'ลบรายการแล้ว','成功新增':'เพิ่มสำเร็จ','新增失敗':'เพิ่มไม่สำเร็จ','不能重複新增相同日子的記錄':'มีรายการของวันที่นี้อยู่แล้ว ไม่สามารถเพิ่มซ้ำได้','系統時間':'เวลาระบบ','歷史以來總收入累計金額':'รายได้สะสมทั้งหมด','工資神器':'ตัวจัดการเงินเดือน'}
+ en:{'新增':'Add','修改':'Edit','刪除':'Delete','複製':'Copy','儲存':'Save','取消':'Cancel','搜尋':'Search','清除':'Clear','完成':'Completed','未完成':'Incomplete','Paid':'Paid','休息':'Off','其他':'Other','工時':'Hours','時薪':'Hourly rate','收入':'Income','總收入':'Total income','本月':'This month','上月':'Last month','今日':'Today','日期':'Date','備註':'Notes','選擇月份':'Select month','匯出':'Export','下載':'Download','服務統計':'Service statistics','圖表':'Charts','確定':'Confirm','返回':'Back','複製到日期':'Copy to date','開始日期':'Start date','結束日期':'End date','月份':'Month','年':'Year','月':'Month','日':'Day','時':'Hours','分鐘':'Minutes','新增記錄':'Add record','修改記錄':'Edit record','刪除記錄':'Delete record','選擇日期':'Select date','開始':'Start','結束':'End','上一月':'Previous month','下一月':'Next month','上一期':'Previous period','今期':'Current period','匯出今期':'Export current period','匯出上一期':'Export previous period','目前無資料可供匯出。':'No data available to export.','歷史以來總收入累計金額：':'All-time cumulative income:','系統時間：':'System time:','圖表載入失敗，請稍後再試':'Chart loading failed. Please try again later.','新增成功':'Added successfully','儲存成功':'Saved successfully','確定刪除？':'Are you sure you want to delete this?','備註（可選）':'Notes (optional)','自訂備註':'Custom note','Paid（已出糧）':'Paid','Off（休息）':'Off','其他（自訂）':'Other (custom)','複製記錄':'Copy records','單日':'Single day','日期範圍':'Date range','套用':'Apply','設定':'Settings','收入統計':'Income statistics','工作日':'Work days','總工時':'Total hours','平均工時':'Average hours','總額':'Total','金額':'Amount','操作':'Actions','狀態':'Status','全部':'All','載入中…':'Loading…','載入中...':'Loading...','週一':'Mon','週二':'Tue','週三':'Wed','週四':'Thu','週五':'Fri','週六':'Sat','週日':'Sun','月度工資日曆':'Monthly Salary Calendar','月收入':'Monthly income','總工時':'Total hours','每日工資':'Daily pay','當日薪資':'Daily pay','本期出糧週期明細':'Current pay-period details','本期出糧週期':'Current pay period','本期':'Current period','上一期':'Previous period','今期總工時':'Current period total hours','上一期總工時':'Previous period total hours','點擊展開':'Click to expand','展開所有以往月份的日曆':'Expand all previous monthly calendars','匯出薪資單':'Export payslip','匯出今期':'Export current period','匯出上一期':'Export previous period','半月工資表':'Semi-monthly salary report','工資管理系統':'Salary Management System','輸入自訂備註':'Enter custom note','自訂備註':'Custom note','確認新增':'Confirm add','批量複製':'Copy in bulk','複製原有日期':'Source date to copy','複製開始日期':'Copy start date','複製結束日期':'Copy end date','單日可留空':'Leave blank for a single day','選擇記錄':'Select record','最新在上':'Newest first','暫無記錄可供複製':'No records available to copy','本期尚無工作薪資記錄':'No salary records for this period','提示':'Tip','請先在頂部控制台新增第一筆資料':'Please add the first record in the top control panel','數據統計與圖表分析':'Statistics and chart analysis','查看圖表':'View charts','收起圖表':'Hide charts','正在載入圖表分析':'Loading chart analysis','展開':'Expand','目前無資料可供匯出':'No data available to export','成功新增記錄':'Record added successfully','找不到要複製的原有日期記錄':'Source record to copy was not found','請選擇有效的複製日期範圍':'Please select a valid copy date range','批量複製完成':'Bulk copy completed','記錄已刪除':'Record deleted','成功新增':'Added successfully','新增失敗':'Failed to add','不能重複新增相同日子的記錄':'A record already exists for this date','系統時間':'System time','歷史以來總收入累計金額':'All-time cumulative income','工資神器':'Salary Manager'},
+ th:{'新增':'เพิ่ม','修改':'แก้ไข','刪除':'ลบ','複製':'คัดลอก','儲存':'บันทึก','取消':'ยกเลิก','搜尋':'ค้นหา','清除':'ล้าง','完成':'เสร็จแล้ว','未完成':'ยังไม่เสร็จ','Paid':'จ่ายแล้ว','休息':'หยุด','其他':'อื่นๆ','工時':'ชั่วโมงทำงาน','時薪':'ค่าจ้างต่อชั่วโมง','收入':'รายได้','總收入':'รายได้รวม','本月':'เดือนนี้','上月':'เดือนก่อน','今日':'วันนี้','日期':'วันที่','備註':'หมายเหตุ','選擇月份':'เลือกเดือน','匯出':'ส่งออก','下載':'ดาวน์โหลด','服務統計':'สถิติบริการ','圖表':'กราฟ','確定':'ยืนยัน','返回':'กลับ','複製到日期':'คัดลอกไปยังวันที่','開始日期':'วันที่เริ่มต้น','結束日期':'วันที่สิ้นสุด','月份':'เดือน','年':'ปี','月':'เดือน','日':'วัน','新增記錄':'เพิ่มรายการ','修改記錄':'แก้ไขรายการ','刪除記錄':'ลบรายการ','選擇日期':'เลือกวันที่','開始':'เริ่มต้น','結束':'สิ้นสุด','上一月':'เดือนก่อน','下一月':'เดือนถัดไป','上一期':'งวดก่อน','今期':'งวดปัจจุบัน','匯出今期':'ส่งออกงวดปัจจุบัน','匯出上一期':'ส่งออกงวดก่อน','目前無資料可供匯出。':'ไม่มีข้อมูลสำหรับส่งออก','歷史以來總收入累計金額：':'รายได้สะสมทั้งหมด:','系統時間：':'เวลาระบบ:','圖表載入失敗，請稍後再試':'โหลดกราฟไม่สำเร็จ กรุณาลองอีกครั้ง','新增成功':'เพิ่มสำเร็จ','儲存成功':'บันทึกสำเร็จ','確定刪除？':'ยืนยันการลบหรือไม่?','備註（可選）':'หมายเหตุ (ไม่บังคับ)','自訂備註':'หมายเหตุที่กำหนดเอง','Paid（已出糧）':'จ่ายแล้ว','Off（休息）':'หยุด','其他（自訂）':'อื่นๆ (กำหนดเอง)','複製記錄':'คัดลอกรายการ','單日':'วันเดียว','日期範圍':'ช่วงวันที่','套用':'ใช้','設定':'ตั้งค่า','收入統計':'สถิติรายได้','工作日':'วันทำงาน','總工時':'ชั่วโมงรวม','平均工時':'ชั่วโมงเฉลี่ย','總額':'ยอดรวม','金額':'จำนวนเงิน','操作':'การดำเนินการ','狀態':'สถานะ','全部':'ทั้งหมด','載入中…':'กำลังโหลด…','載入中...':'กำลังโหลด...','週一':'จ.','週二':'อ.','週三':'พ.','週四':'พฤ.','週五':'ศ.','週六':'ส.','週日':'อา.','月度工資日曆':'ปฏิทินเงินเดือนรายเดือน','月收入':'รายได้ต่อเดือน','總工時':'ชั่วโมงรวม','每日工資':'ค่าจ้างรายวัน','當日薪資':'ค่าจ้างรายวัน','本期出糧週期明細':'รายละเอียดงวดจ่ายเงินปัจจุบัน','本期出糧週期':'งวดจ่ายเงินปัจจุบัน','本期':'งวดปัจจุบัน','上一期':'งวดก่อนหน้า','今期總工時':'ชั่วโมงรวมงวดปัจจุบัน','上一期總工時':'ชั่วโมงรวมงวดก่อนหน้า','點擊展開':'คลิกเพื่อขยาย','展開所有以往月份的日曆':'ขยายปฏิทินเดือนก่อนหน้าทั้งหมด','匯出薪資單':'ส่งออกสลิปเงินเดือน','匯出今期':'ส่งออกงวดปัจจุบัน','匯出上一期':'ส่งออกงวดก่อนหน้า','半月工資表':'รายงานเงินเดือนรายครึ่งเดือน','工資管理系統':'ระบบจัดการเงินเดือน','輸入自訂備註':'ป้อนหมายเหตุที่กำหนดเอง','自訂備註':'หมายเหตุที่กำหนดเอง','確認新增':'ยืนยันการเพิ่ม','批量複製':'คัดลอกหลายรายการ','複製原有日期':'วันที่ต้นทาง','複製開始日期':'วันที่เริ่มคัดลอก','複製結束日期':'วันที่สิ้นสุดการคัดลอก','單日可留空':'เว้นว่างได้หากเป็นวันเดียว','選擇記錄':'เลือกรายการ','最新在上':'รายการล่าสุดอยู่ด้านบน','暫無記錄可供複製':'ไม่มีรายการให้คัดลอก','本期尚無工作薪資記錄':'ไม่มีบันทึกค่าจ้างในงวดนี้','提示':'คำแนะนำ','請先在頂部控制台新增第一筆資料':'กรุณาเพิ่มรายการแรกที่แผงควบคุมด้านบน','數據統計與圖表分析':'สถิติและการวิเคราะห์กราฟ','查看圖表':'ดูกราฟ','收起圖表':'ซ่อนกราฟ','正在載入圖表分析':'กำลังโหลดการวิเคราะห์กราฟ','展開':'ขยาย','目前無資料可供匯出':'ไม่มีข้อมูลสำหรับส่งออก','成功新增記錄':'เพิ่มรายการสำเร็จ','找不到要複製的原有日期記錄':'ไม่พบรายการต้นทางที่จะคัดลอก','請選擇有效的複製日期範圍':'กรุณาเลือกช่วงวันที่คัดลอกที่ถูกต้อง','批量複製完成':'คัดลอกหลายรายการเสร็จแล้ว','記錄已刪除':'ลบรายการแล้ว','成功新增':'เพิ่มสำเร็จ','新增失敗':'เพิ่มไม่สำเร็จ','不能重複新增相同日子的記錄':'มีรายการของวันที่นี้อยู่แล้ว ไม่สามารถเพิ่มซ้ำได้','系統時間':'เวลาระบบ','歷史以來總收入累計金額':'รายได้สะสมทั้งหมด','工資神器':'ตัวจัดการเงินเดือน'}
  };
 
  Object.assign(maps.en, {'總金💰':'Total 💰'});
  Object.assign(maps.th, {'總金💰':'ยอดรวม 💰'});
  // Expanded common UI vocabulary so labels, mixed text, and dynamically rendered controls are localized.
- Object.assign(maps.en, {'新增資料': 'Add data', '新增工資': 'Add salary', '工作記錄': 'Work records', '工資記錄': 'Salary records', '工資日曆': 'Salary calendar', '出糧日期': 'Payday', '出糧日': 'Payday', '月薪': 'Monthly salary', '日薪': 'Daily pay', '時薪': 'Hourly pay', '工資': 'Salary', '薪金': 'Wages', '金額': 'Amount', '工作時數': 'Working hours', '總時數': 'Total hours', '收入合計': 'Total income', '本月總收入': "This month's total income", '上月總收入': "Last month's total income", '本期收入': 'Current period income', '上期收入': 'Previous period income', '備註': 'Notes', '狀態': 'Status', '已付款': 'Paid', '未付款': 'Unpaid', '休假': 'Day off', '自訂': 'Custom', '其他': 'Other', '選擇': 'Select', '請選擇': 'Please select', '請輸入': 'Please enter', '新增日期': 'Add date', '修改日期': 'Edit date', '刪除記錄': 'Delete record', '確認刪除': 'Confirm deletion', '確定要刪除嗎？': 'Are you sure you want to delete this?', '複製日期': 'Copy date', '複製記錄至其他日期': 'Copy records to another date', '開始日期': 'Start date', '結束日期': 'End date', '單日複製': 'Copy one day', '批量複製': 'Bulk copy', '複製成功': 'Copied successfully', '複製失敗': 'Copy failed', '儲存成功': 'Saved successfully', '儲存失敗': 'Save failed', '更新成功': 'Updated successfully', '刪除成功': 'Deleted successfully', '載入失敗': 'Failed to load', '資料載入中': 'Loading data', '沒有資料': 'No data', '暫無資料': 'No data available', '服務統計': 'Service statistics', '收入統計': 'Income statistics', '工時統計': 'Hours statistics', '每月統計': 'Monthly statistics', '圖表分析': 'Chart analysis', '顯示圖表': 'Show charts', '隱藏圖表': 'Hide charts', '展開全部': 'Expand all', '收起全部': 'Collapse all', '匯出 Excel': 'Export Excel', '匯出 CSV': 'Export CSV', '匯出 PDF': 'Export PDF', '下載圖片': 'Download image', '日間': 'Light', '夜間': 'Dark', '主題': 'Theme', '設定': 'Settings', '返回主頁': 'Back to home', '上一頁': 'Previous', '下一頁': 'Next', '上個月': 'Previous month', '下個月': 'Next month', '星期日': 'Sunday', '星期一': 'Monday', '星期二': 'Tuesday', '星期三': 'Wednesday', '星期四': 'Thursday', '星期五': 'Friday', '星期六': 'Saturday', '總計': 'Total', '平均': 'Average', '累計': 'Cumulative', '歷史累計收入': 'Historical cumulative income', '系統時間': 'System time', '載入圖表失敗，請稍後再試': 'Chart loading failed. Please try again later.'});
- Object.assign(maps.th, {'新增資料': 'เพิ่มข้อมูล', '新增工資': 'เพิ่มค่าจ้าง', '工作記錄': 'บันทึกการทำงาน', '工資記錄': 'บันทึกเงินเดือน', '工資日曆': 'ปฏิทินเงินเดือน', '出糧日期': 'วันจ่ายเงิน', '出糧日': 'วันจ่ายเงิน', '月薪': 'เงินเดือนรายเดือน', '日薪': 'ค่าจ้างรายวัน', '時薪': 'ค่าจ้างต่อชั่วโมง', '工資': 'เงินเดือน', '薪金': 'ค่าจ้าง', '金額': 'จำนวนเงิน', '工作時數': 'ชั่วโมงทำงาน', '總時數': 'ชั่วโมงรวม', '收入合計': 'รายได้รวม', '本月總收入': 'รายได้รวมเดือนนี้', '上月總收入': 'รายได้รวมเดือนก่อน', '本期收入': 'รายได้งวดปัจจุบัน', '上期收入': 'รายได้งวดก่อน', '備註': 'หมายเหตุ', '狀態': 'สถานะ', '已付款': 'จ่ายแล้ว', '未付款': 'ยังไม่จ่าย', '休假': 'วันหยุด', '自訂': 'กำหนดเอง', '其他': 'อื่นๆ', '選擇': 'เลือก', '請選擇': 'กรุณาเลือก', '請輸入': 'กรุณากรอก', '新增日期': 'เพิ่มวันที่', '修改日期': 'แก้ไขวันที่', '刪除記錄': 'ลบบันทึก', '確認刪除': 'ยืนยันการลบ', '確定要刪除嗎？': 'คุณแน่ใจหรือไม่ว่าต้องการลบ?', '複製日期': 'คัดลอกวันที่', '複製記錄至其他日期': 'คัดลอกบันทึกไปยังวันอื่น', '開始日期': 'วันที่เริ่มต้น', '結束日期': 'วันที่สิ้นสุด', '單日複製': 'คัดลอกวันเดียว', '批量複製': 'คัดลอกหลายรายการ', '複製成功': 'คัดลอกสำเร็จ', '複製失敗': 'คัดลอกไม่สำเร็จ', '儲存成功': 'บันทึกสำเร็จ', '儲存失敗': 'บันทึกไม่สำเร็จ', '更新成功': 'อัปเดตสำเร็จ', '刪除成功': 'ลบสำเร็จ', '載入失敗': 'โหลดไม่สำเร็จ', '資料載入中': 'กำลังโหลดข้อมูล', '沒有資料': 'ไม่มีข้อมูล', '暫無資料': 'ไม่มีข้อมูล', '服務統計': 'สถิติบริการ', '收入統計': 'สถิติรายได้', '工時統計': 'สถิติชั่วโมงทำงาน', '每月統計': 'สถิติรายเดือน', '圖表分析': 'วิเคราะห์กราฟ', '顯示圖表': 'แสดงกราฟ', '隱藏圖表': 'ซ่อนกราฟ', '展開全部': 'ขยายทั้งหมด', '收起全部': 'ย่อทั้งหมด', '匯出 Excel': 'ส่งออก Excel', '匯出 CSV': 'ส่งออก CSV', '匯出 PDF': 'ส่งออก PDF', '下載圖片': 'ดาวน์โหลดรูปภาพ', '日間': 'กลางวัน', '夜間': 'กลางคืน', '主題': 'ธีม', '設定': 'ตั้งค่า', '返回主頁': 'กลับหน้าหลัก', '上一頁': 'ก่อนหน้า', '下一頁': 'ถัดไป', '上個月': 'เดือนก่อน', '下個月': 'เดือนถัดไป', '星期日': 'วันอาทิตย์', '星期一': 'วันจันทร์', '星期二': 'วันอังคาร', '星期三': 'วันพุธ', '星期四': 'วันพฤหัสบดี', '星期五': 'วันศุกร์', '星期六': 'วันเสาร์', '總計': 'รวม', '平均': 'เฉลี่ย', '累計': 'สะสม', '歷史累計收入': 'รายได้สะสมย้อนหลัง', '系統時間': 'เวลาระบบ', '載入圖表失敗，請稍後再試': 'โหลดกราฟไม่สำเร็จ กรุณาลองอีกครั้ง'});
+ Object.assign(maps.en, {'新增資料': 'Add data', '新增工資': 'Add salary', '工作記錄': 'Work records', '工資記錄': 'Salary records', '工資日曆': 'Salary calendar', '出糧日期': 'Payday', '出糧日': 'Payday', '月薪': 'Monthly salary', '日薪': 'Daily pay', '時薪': 'Hourly pay', '工資': 'Salary', '薪金': 'Wages', '金額': 'Amount', '工作時數': 'Working hours', '總時數': 'Total hours', '收入合計': 'Total income', '本月總收入': "This month's total income", '上月總收入': "Last month's total income", '本期收入': 'Current period income', '上期收入': 'Previous period income', '備註': 'Notes', '狀態': 'Status', '已付款': 'Paid', '未付款': 'Unpaid', '休假': 'Day off', '自訂': 'Custom', '其他': 'Other', '選擇': 'Select', '請選擇': 'Please select', '請輸入': 'Please enter', '新增日期': 'Add date', '修改日期': 'Edit date', '刪除記錄': 'Delete record', '確認刪除': 'Confirm deletion', '確定要刪除嗎？': 'Are you sure you want to delete this?', '複製日期': 'Copy date', '複製記錄至其他日期': 'Copy records to another date', '開始日期': 'Start date', '結束日期': 'End date', '單日複製': 'Copy one day', '批量複製': 'Bulk copy', '複製成功': 'Copied successfully', '複製失敗': 'Copy failed', '儲存成功': 'Saved successfully', '儲存失敗': 'Save failed', '更新成功': 'Updated successfully', '刪除成功': 'Deleted successfully', '載入失敗': 'Failed to load', '資料載入中': 'Loading data', '沒有資料': 'No data', '暫無資料': 'No data available', '服務統計': 'Service statistics', '收入統計': 'Income statistics', '工時統計': 'Hours statistics', '每月統計': 'Monthly statistics', '圖表分析': 'Chart analysis', '顯示圖表': 'Show charts', '隱藏圖表': 'Hide charts', '展開全部': 'Expand all', '收起全部': 'Collapse all', '匯出 Excel': 'Export Excel', '匯出 CSV': 'Export CSV', '匯出 PDF': 'Export PDF', '下載圖片': 'Download image', '設定': 'Settings', '返回主頁': 'Back to home', '上一頁': 'Previous', '下一頁': 'Next', '上個月': 'Previous month', '下個月': 'Next month', '星期日': 'Sunday', '星期一': 'Monday', '星期二': 'Tuesday', '星期三': 'Wednesday', '星期四': 'Thursday', '星期五': 'Friday', '星期六': 'Saturday', '總計': 'Total', '平均': 'Average', '累計': 'Cumulative', '歷史累計收入': 'Historical cumulative income', '系統時間': 'System time', '載入圖表失敗，請稍後再試': 'Chart loading failed. Please try again later.'});
+ Object.assign(maps.th, {'新增資料': 'เพิ่มข้อมูล', '新增工資': 'เพิ่มค่าจ้าง', '工作記錄': 'บันทึกการทำงาน', '工資記錄': 'บันทึกเงินเดือน', '工資日曆': 'ปฏิทินเงินเดือน', '出糧日期': 'วันจ่ายเงิน', '出糧日': 'วันจ่ายเงิน', '月薪': 'เงินเดือนรายเดือน', '日薪': 'ค่าจ้างรายวัน', '時薪': 'ค่าจ้างต่อชั่วโมง', '工資': 'เงินเดือน', '薪金': 'ค่าจ้าง', '金額': 'จำนวนเงิน', '工作時數': 'ชั่วโมงทำงาน', '總時數': 'ชั่วโมงรวม', '收入合計': 'รายได้รวม', '本月總收入': 'รายได้รวมเดือนนี้', '上月總收入': 'รายได้รวมเดือนก่อน', '本期收入': 'รายได้งวดปัจจุบัน', '上期收入': 'รายได้งวดก่อน', '備註': 'หมายเหตุ', '狀態': 'สถานะ', '已付款': 'จ่ายแล้ว', '未付款': 'ยังไม่จ่าย', '休假': 'วันหยุด', '自訂': 'กำหนดเอง', '其他': 'อื่นๆ', '選擇': 'เลือก', '請選擇': 'กรุณาเลือก', '請輸入': 'กรุณากรอก', '新增日期': 'เพิ่มวันที่', '修改日期': 'แก้ไขวันที่', '刪除記錄': 'ลบบันทึก', '確認刪除': 'ยืนยันการลบ', '確定要刪除嗎？': 'คุณแน่ใจหรือไม่ว่าต้องการลบ?', '複製日期': 'คัดลอกวันที่', '複製記錄至其他日期': 'คัดลอกบันทึกไปยังวันอื่น', '開始日期': 'วันที่เริ่มต้น', '結束日期': 'วันที่สิ้นสุด', '單日複製': 'คัดลอกวันเดียว', '批量複製': 'คัดลอกหลายรายการ', '複製成功': 'คัดลอกสำเร็จ', '複製失敗': 'คัดลอกไม่สำเร็จ', '儲存成功': 'บันทึกสำเร็จ', '儲存失敗': 'บันทึกไม่สำเร็จ', '更新成功': 'อัปเดตสำเร็จ', '刪除成功': 'ลบสำเร็จ', '載入失敗': 'โหลดไม่สำเร็จ', '資料載入中': 'กำลังโหลดข้อมูล', '沒有資料': 'ไม่มีข้อมูล', '暫無資料': 'ไม่มีข้อมูล', '服務統計': 'สถิติบริการ', '收入統計': 'สถิติรายได้', '工時統計': 'สถิติชั่วโมงทำงาน', '每月統計': 'สถิติรายเดือน', '圖表分析': 'วิเคราะห์กราฟ', '顯示圖表': 'แสดงกราฟ', '隱藏圖表': 'ซ่อนกราฟ', '展開全部': 'ขยายทั้งหมด', '收起全部': 'ย่อทั้งหมด', '匯出 Excel': 'ส่งออก Excel', '匯出 CSV': 'ส่งออก CSV', '匯出 PDF': 'ส่งออก PDF', '下載圖片': 'ดาวน์โหลดรูปภาพ', '設定': 'ตั้งค่า', '返回主頁': 'กลับหน้าหลัก', '上一頁': 'ก่อนหน้า', '下一頁': 'ถัดไป', '上個月': 'เดือนก่อน', '下個月': 'เดือนถัดไป', '星期日': 'วันอาทิตย์', '星期一': 'วันจันทร์', '星期二': 'วันอังคาร', '星期三': 'วันพุธ', '星期四': 'วันพฤหัสบดี', '星期五': 'วันศุกร์', '星期六': 'วันเสาร์', '總計': 'รวม', '平均': 'เฉลี่ย', '累計': 'สะสม', '歷史累計收入': 'รายได้สะสมย้อนหลัง', '系統時間': 'เวลาระบบ', '載入圖表失敗，請稍後再試': 'โหลดกราฟไม่สำเร็จ กรุณาลองอีกครั้ง'});
  // Targeted fixes for labels previously remaining in Chinese.
  Object.assign(maps.en, {'總金💰': 'Total💰', '總金': 'Total', '更新': 'Update', '更新記錄': 'Update record', '更新成功': 'Updated successfully', '更新失敗': 'Update failed', '修改/刪除': 'Edit / Delete', '月度工資日曆': 'Monthly Salary Calendar', '月度工資日曆 (最近)': 'Monthly Salary Calendar (Recent)', '(最近)': '(Recent)', '最近': 'Recent', '星期日': 'Sunday', '星期天': 'Sunday', '星期一': 'Monday', '星期二': 'Tuesday', '星期三': 'Wednesday', '星期四': 'Thursday', '星期五': 'Friday', '星期六': 'Saturday', '星期': 'Day', '每日薪資明細表': 'Daily Salary Details', '日期': 'Date', '工時': 'Hours', '當日薪資': 'Daily Pay', '備註': 'Notes', '本期出糧週期明細': 'Current Pay-period Details', '出糧週期': 'Pay Period', '週期開始': 'Period Start', '週期結束': 'Period End', '總工時': 'Total Hours', '總薪資': 'Total Pay', '本期': 'Current Period', '上期': 'Previous Period', '新增': 'Add', '儲存': 'Save', '取消': 'Cancel', '確定': 'Confirm', '選擇日期': 'Select Date', '日期範圍': 'Date Range', '匯出': 'Export', '下載': 'Download', '操作': 'Actions', '金額': 'Amount', '總計': 'Total', '工資': 'Salary', '薪資': 'Pay', '目前無資料': 'No data available', '沒有資料': 'No data'});
  Object.assign(maps.th, {'總金💰': 'ยอดรวม💰', '總金': 'ยอดรวม', '更新': 'อัปเดต', '更新記錄': 'อัปเดตรายการ', '更新成功': 'อัปเดตสำเร็จ', '更新失敗': 'อัปเดตไม่สำเร็จ', '修改/刪除': 'แก้ไข / ลบ', '月度工資日曆': 'ปฏิทินเงินเดือนรายเดือน', '月度工資日曆 (最近)': 'ปฏิทินเงินเดือนรายเดือน (ล่าสุด)', '(最近)': '(ล่าสุด)', '最近': 'ล่าสุด', '星期日': 'วันอาทิตย์', '星期天': 'วันอาทิตย์', '星期一': 'วันจันทร์', '星期二': 'วันอังคาร', '星期三': 'วันพุธ', '星期四': 'วันพฤหัสบดี', '星期五': 'วันศุกร์', '星期六': 'วันเสาร์', '星期': 'วัน', '每日薪資明細表': 'รายละเอียดค่าจ้างรายวัน', '日期': 'วันที่', '工時': 'ชั่วโมงทำงาน', '當日薪資': 'ค่าจ้างรายวัน', '備註': 'หมายเหตุ', '本期出糧週期明細': 'รายละเอียดงวดจ่ายเงินปัจจุบัน', '出糧週期': 'งวดจ่ายเงิน', '週期開始': 'เริ่มงวด', '週期結束': 'สิ้นสุดงวด', '總工時': 'ชั่วโมงรวม', '總薪資': 'ค่าจ้างรวม', '本期': 'งวดปัจจุบัน', '上期': 'งวดก่อนหน้า', '新增': 'เพิ่ม', '儲存': 'บันทึก', '取消': 'ยกเลิก', '確定': 'ยืนยัน', '選擇日期': 'เลือกวันที่', '日期範圍': 'ช่วงวันที่', '匯出': 'ส่งออก', '下載': 'ดาวน์โหลด', '操作': 'การดำเนินการ', '金額': 'จำนวนเงิน', '總計': 'รวม', '工資': 'ค่าจ้าง', '薪資': 'ค่าจ้าง', '目前無資料': 'ไม่มีข้อมูล', '沒有資料': 'ไม่มีข้อมูล'});
+ Object.assign(maps.en, {'📅 同步返工日去日曆 App（只顯示返工日）': '📅 Sync work days to calendar app (work days only)'});
+ Object.assign(maps.th, {'📅 同步返工日去日曆 App（只顯示返工日）': '📅 ซิงก์วันทำงานไปยังแอปปฏิทิน (เฉพาะวันทำงาน)'});
+ Object.assign(maps.en, {'⏰ 新增特別返工時間':'⏰ Add special work time','新增特別返工時間':'Add special work time','特別返工開始':'Special work start','特別返工結束':'Special work end','移除特別返工時間':'Remove special work time','鬧鐘提早2小時':'Alarm 2 hours before','特別返工時間不正確，請填開始同結束時間':'Special work time is invalid; enter start and end times'});
+ Object.assign(maps.th, {'⏰ 新增特別返工時間':'⏰ เพิ่มเวลาทำงานพิเศษ','新增特別返工時間':'เพิ่มเวลาทำงานพิเศษ','特別返工開始':'เริ่มงานพิเศษ','特別返工結束':'เลิกงานพิเศษ','移除特別返工時間':'ลบเวลาทำงานพิเศษ','鬧鐘提早2小時':'เตือนก่อน 2 ชั่วโมง','特別返工時間不正確，請填開始同結束時間':'เวลาทำงานพิเศษไม่ถูกต้อง กรุณากรอกเวลาเริ่มและเวลาเลิก'});
  let lang='zh-Hant';
  try { const r=await fetch('/get_language',{credentials:'same-origin',cache:'no-store'}); if(r.ok){const d=await r.json();lang=d.language||lang;} } catch(e) { console.warn('Cannot read shared language setting',e); }
  document.documentElement.lang=lang==='en'?'en':lang==='th'?'th':'zh-Hant';
@@ -1183,7 +2207,7 @@ body.salary-3d-mode .report-card:hover {
       : `📂 ขยายปฏิทินเดือนก่อนหน้าทั้งหมด (${count} เดือน)`;
     raw = raw.replace(olderMonths[0], localized);
    }
-   // CMHK edit/delete record selector label.
+   // Job edit/delete record selector label.
    if (lang === 'en') raw = raw.replace(/紀錄:/g, 'Record:');
    else if (lang === 'th') raw = raw.replace(/紀錄:/g, 'รายการ:');
    const trimmed=raw.trim();
@@ -1200,10 +2224,6 @@ body.salary-3d-mode .report-card:hover {
 
  // Targeted fixes for remaining hard-coded Chinese labels and units.
  const extraEn = {
-  '✈️ Cathay Cargo Pay管理系統':'✈️ Cathay Cargo Pay Management System',
-  'Cathay Cargo Pay管理系統':'Cathay Cargo Pay Management System',
-  '⚙️ Cargo':'⚙️ Cargo',
-  '⚙️ CMHK':'⚙️ CMHK','⚙️ CMHK':'⚙️ CMHK','⚙️ CMHK':'⚙️ CMHK',
   '總工時':'Total Hours','小時':'hours','工作日數':'Work Days','天':'days',
   '週一':'Monday','週二':'Tuesday','週三':'Wednesday','週四':'Thursday','週五':'Friday','週六':'Saturday','週日':'Sunday',
   '星期一':'Monday','星期二':'Tuesday','星期三':'Wednesday','星期四':'Thursday','星期五':'Friday','星期六':'Saturday','星期日':'Sunday',
@@ -1211,9 +2231,6 @@ body.salary-3d-mode .report-card:hover {
   '📊 本期出糧週期明細':'📊 Current Pay-period Details','📅 工作日數':'📅 Work Days','⏱️ 總工時':'⏱️ Total Hours'
  };
  const extraTh = {
-  '✈️ Cathay Cargo Pay管理系統':'✈️ ระบบจัดการเงินเดือน Cathay Cargo Pay',
-  'Cathay Cargo Pay管理系統':'ระบบจัดการเงินเดือน Cathay Cargo Pay',
-  '⚙️ Cargo':'⚙️ Cargo','⚙️ CMHK':'⚙️ CMHK','⚙️ CMHK':'⚙️ CMHK','⚙️ CMHK':'⚙️ CMHK',
   '總工時':'ชั่วโมงรวม','小時':'ชั่วโมง','工作日數':'วันทำงาน','天':'วัน',
   '週一':'จันทร์','週二':'อังคาร','週三':'พุธ','週四':'พฤหัสบดี','週五':'ศุกร์','週六':'เสาร์','週日':'อาทิตย์',
   '星期一':'วันจันทร์','星期二':'วันอังคาร','星期三':'วันพุธ','星期四':'วันพฤหัสบดี','星期五':'วันศุกร์','星期六':'วันเสาร์','星期日':'วันอาทิตย์',
@@ -1230,50 +2247,22 @@ body.salary-3d-mode .report-card:hover {
 </script>
 <script>
 (function(){
-  function applyPortalTheme(theme){
-    const dark = theme !== 'light';
-    document.body.classList.toggle('dark-mode', dark);
-    document.body.classList.toggle('light-mode', !dark);
-    // 同步保存到 CMHK session，讓重新整理後仍跟隨主頁主題。
-    try {
-      const body = new URLSearchParams(); body.set('theme', dark ? 'dark-mode' : 'light-mode');
-      fetch('set_theme', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'}, body:body.toString(), redirect:'manual'}).catch(()=>{});
-    } catch(e) {}
-  }
-  window.addEventListener('message', function(event){
-    if(event.data && event.data.type === 'salary-tool-theme') applyPortalTheme(event.data.theme);
-  });
-  window.parent.postMessage({type:'salary-tool-theme-ready'}, '*');
-})();
-</script>
-<script>
-(function(){
-  // Built-in synthesized click sound: no external MP3/WAV file required.
+  // Built-in synthesized click sound at full volume: no external MP3/WAV file required.
   let audioContext=null;
-  let modeEnabled=null;
-  function enabled(){
-    if(modeEnabled!==null) return modeEnabled;
-    try { return localStorage.getItem('salary_tool_3d_mode')==='on'; } catch(e) { return false; }
-  }
   function play(){
-    // Sound volume works independently of the 3D visual mode.
     try {
       const AudioCtx=window.AudioContext||window.webkitAudioContext;
       if(!AudioCtx) return;
       if(!audioContext) audioContext=new AudioCtx();
       if(audioContext.state==='suspended') audioContext.resume();
       const now=audioContext.currentTime;
-      let volume=70;
-      try { volume=Math.max(0,Math.min(100,Number(localStorage.getItem('salary_tool_sound_volume')||70))); } catch(e) {}
-      if(volume<=0) return;
-      const volumeScale=volume/100;
       const osc=audioContext.createOscillator();
       const gain=audioContext.createGain();
       osc.type='sine';
       osc.frequency.setValueAtTime(1050,now);
       osc.frequency.exponentialRampToValueAtTime(720,now+0.045);
       gain.gain.setValueAtTime(0.0001,now);
-      gain.gain.exponentialRampToValueAtTime(0.16*volumeScale,now+0.006);
+      gain.gain.exponentialRampToValueAtTime(0.16,now+0.006);
       gain.gain.exponentialRampToValueAtTime(0.0001,now+0.075);
       osc.connect(gain); gain.connect(audioContext.destination);
       osc.start(now); osc.stop(now+0.08);
@@ -1286,131 +2275,89 @@ body.salary-3d-mode .report-card:hover {
     const el=target.closest('button,input,select,textarea,a,summary,label,[role],[onclick],[tabindex],.btn,[data-bs-toggle],td,th,.calendar-card,.calendar-day,.day-cell,.date-cell,.clickable');
     if(el) play();
   },true);
-  window.addEventListener('message',function(e){
-    if(e.data&&e.data.type==='salary-tool-3d-mode'){
-      modeEnabled=!!e.data.enabled;
-      try { localStorage.setItem('salary_tool_3d_mode',modeEnabled?'on':'off'); } catch(_) {}
-    }
-    if(e.data&&e.data.type==='salary-tool-sound-volume'){
-      const volume=Math.max(0,Math.min(100,Number(e.data.volume)||0));
-      try { localStorage.setItem('salary_tool_sound_volume',String(volume)); } catch(_) {}
-    }
-  });
-  try { modeEnabled=localStorage.getItem('salary_tool_3d_mode')==='on'; } catch(_) {}
 })();
-
 </script>
-<style id="cmhkCustomDatePickerStyles">
-#cmhkDatePickerPopup{position:fixed;z-index:20000;width:270px;padding:12px;border-radius:14px;
+<style id="jobCustomDatePickerStyles">
+#jobDatePickerPopup{position:fixed;z-index:20000;width:270px;padding:12px;border-radius:14px;
  background:var(--card-bg,rgba(255,255,255,.98));color:var(--text-color,#222);
  border:1px solid rgba(120,160,130,.45);box-shadow:0 12px 32px rgba(0,0,0,.28);
  font:14px system-ui,-apple-system,"Segoe UI",sans-serif;box-sizing:border-box}
-#cmhkDatePickerPopup *{box-sizing:border-box}
-#cmhkDatePickerPopup .dp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
-#cmhkDatePickerPopup .dp-title{font-weight:700;flex:1;text-align:center}
-#cmhkDatePickerPopup button{border:0;border-radius:8px;cursor:pointer;color:inherit;background:rgba(120,180,130,.18)}
-#cmhkDatePickerPopup .dp-nav{width:34px;height:32px;font-size:19px}
-#cmhkDatePickerPopup .dp-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center}
-#cmhkDatePickerPopup .dp-week{font-size:12px;font-weight:700;opacity:.7;padding:5px 0}
-#cmhkDatePickerPopup .dp-day{height:31px;font-size:13px;background:transparent}
-#cmhkDatePickerPopup .dp-day:hover{background:rgba(76,175,80,.2)}
-#cmhkDatePickerPopup .dp-day.dp-selected{background:#1976d2;color:#fff;font-weight:700}
-#cmhkDatePickerPopup .dp-day.dp-today{outline:1px solid #4caf50}
-#cmhkDatePickerPopup .dp-foot{display:flex;justify-content:space-between;margin-top:9px}
-#cmhkDatePickerPopup .dp-foot button{padding:6px 10px;font-size:12px}
-#cmhkDatePickerPopup.cmhk-datepicker-dark{background:#17231f!important;color:#e8f1eb!important;border:1px solid rgba(129,199,132,.6)!important;box-shadow:0 12px 34px rgba(0,0,0,.65)!important}
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-title,
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-week,
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-day{color:#e8f1eb!important}
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-nav,
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-foot button{color:#a5e6ad!important;background:rgba(76,175,80,.18)!important}
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-day:hover{background:rgba(129,199,132,.25)!important}
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-day.dp-selected{background:#2e7d32!important;color:#fff!important}
-#cmhkDatePickerPopup.cmhk-datepicker-dark .dp-day.dp-today{outline-color:#81c784!important}
-.cmhk-date-trigger{display:inline-flex!important;align-items:center!important;justify-content:space-between!important;gap:8px;
+#jobDatePickerPopup *{box-sizing:border-box}
+#jobDatePickerPopup .dp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+#jobDatePickerPopup .dp-title{font-weight:700;flex:1;text-align:center}
+#jobDatePickerPopup button{border:0;border-radius:8px;cursor:pointer;color:inherit;background:rgba(120,180,130,.18)}
+#jobDatePickerPopup .dp-nav{width:34px;height:32px;font-size:19px}
+#jobDatePickerPopup .dp-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center}
+#jobDatePickerPopup .dp-week{font-size:12px;font-weight:700;opacity:.7;padding:5px 0}
+#jobDatePickerPopup .dp-day{height:31px;font-size:13px;background:transparent}
+#jobDatePickerPopup .dp-day:hover{background:rgba(76,175,80,.2)}
+#jobDatePickerPopup .dp-day.dp-selected{background:#1976d2;color:#fff;font-weight:700}
+#jobDatePickerPopup .dp-day.dp-today{outline:1px solid #4caf50}
+#jobDatePickerPopup .dp-foot{display:flex;justify-content:space-between;margin-top:9px}
+#jobDatePickerPopup .dp-foot button{padding:6px 10px;font-size:12px}
+#jobDatePickerPopup.job-datepicker-cyberpunk{background:#17231f!important;color:#e8f1eb!important;border:1px solid rgba(129,199,132,.6)!important;box-shadow:0 12px 34px rgba(0,0,0,.65)!important}
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-title,
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-week,
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-day{color:#e8f1eb!important}
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-nav,
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-foot button{color:#a5e6ad!important;background:rgba(76,175,80,.18)!important}
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-day:hover{background:rgba(129,199,132,.25)!important}
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-day.dp-selected{background:#2e7d32!important;color:#fff!important}
+#jobDatePickerPopup.job-datepicker-cyberpunk .dp-day.dp-today{outline-color:#81c784!important}
+.job-date-trigger{display:inline-flex!important;align-items:center!important;justify-content:space-between!important;gap:8px;
  min-height:30px;padding:5px 9px!important;border:1px solid #b8c9bd!important;border-radius:6px!important;
  background:#ffffff!important;color:#26352b!important;font:13px system-ui,-apple-system,"Segoe UI",sans-serif!important;
  cursor:pointer;white-space:nowrap}
-.cmhk-date-trigger .dp-calendar-icon{font-size:15px;line-height:1}
-.cmhk-date-trigger.cmhk-datepicker-dark{background:#17231f!important;color:#e8f1eb!important;border-color:#81c784!important}
+.job-date-trigger .dp-calendar-icon{font-size:15px;line-height:1}
+.job-date-trigger.job-datepicker-cyberpunk{background:#17231f!important;color:#e8f1eb!important;border-color:#81c784!important}
 
-/* CMHK date picker: explicit dark-theme palette */
-body.dark-mode #cmhkDatePickerPopup,
-body.night-mode #cmhkDatePickerPopup,
-.dark-mode #cmhkDatePickerPopup {
+/* Job date picker: Cyberpunk palette */
+body.theme-cyberpunk #jobDatePickerPopup {
     background: #17231f !important;
     color: #e8f1eb !important;
     border: 1px solid rgba(129, 199, 132, .55) !important;
     box-shadow: 0 12px 34px rgba(0, 0, 0, .62), 0 0 12px rgba(76, 175, 80, .12) !important;
 }
-body.dark-mode #cmhkDatePickerPopup .dp-title,
-body.dark-mode #cmhkDatePickerPopup .dp-week,
-body.dark-mode #cmhkDatePickerPopup .dp-day,
-body.night-mode #cmhkDatePickerPopup .dp-title,
-body.night-mode #cmhkDatePickerPopup .dp-week,
-body.night-mode #cmhkDatePickerPopup .dp-day,
-.dark-mode #cmhkDatePickerPopup .dp-title,
-.dark-mode #cmhkDatePickerPopup .dp-week,
-.dark-mode #cmhkDatePickerPopup .dp-day {
+body.theme-cyberpunk #jobDatePickerPopup .dp-title,
+body.theme-cyberpunk #jobDatePickerPopup .dp-week,
+body.theme-cyberpunk #jobDatePickerPopup .dp-day {
     color: #e8f1eb !important;
 }
-body.dark-mode #cmhkDatePickerPopup .dp-nav,
-body.dark-mode #cmhkDatePickerPopup .dp-foot button,
-body.night-mode #cmhkDatePickerPopup .dp-nav,
-body.night-mode #cmhkDatePickerPopup .dp-foot button,
-.dark-mode #cmhkDatePickerPopup .dp-nav,
-.dark-mode #cmhkDatePickerPopup .dp-foot button {
+body.theme-cyberpunk #jobDatePickerPopup .dp-nav,
+body.theme-cyberpunk #jobDatePickerPopup .dp-foot button {
     color: #a5e6ad !important;
     background: rgba(76, 175, 80, .16) !important;
 }
-body.dark-mode #cmhkDatePickerPopup .dp-day:hover,
-body.dark-mode #cmhkDatePickerPopup .dp-nav:hover,
-body.dark-mode #cmhkDatePickerPopup .dp-foot button:hover,
-body.night-mode #cmhkDatePickerPopup .dp-day:hover,
-body.night-mode #cmhkDatePickerPopup .dp-nav:hover,
-body.night-mode #cmhkDatePickerPopup .dp-foot button:hover,
-.dark-mode #cmhkDatePickerPopup .dp-day:hover,
-.dark-mode #cmhkDatePickerPopup .dp-nav:hover,
-.dark-mode #cmhkDatePickerPopup .dp-foot button:hover {
+body.theme-cyberpunk #jobDatePickerPopup .dp-day:hover,
+body.theme-cyberpunk #jobDatePickerPopup .dp-nav:hover,
+body.theme-cyberpunk #jobDatePickerPopup .dp-foot button:hover {
     background: rgba(129, 199, 132, .24) !important;
 }
-body.dark-mode #cmhkDatePickerPopup .dp-day.dp-selected,
-body.night-mode #cmhkDatePickerPopup .dp-day.dp-selected,
-.dark-mode #cmhkDatePickerPopup .dp-day.dp-selected {
+body.theme-cyberpunk #jobDatePickerPopup .dp-day.dp-selected {
     background: #2e7d32 !important;
     color: #ffffff !important;
 }
-body.dark-mode #cmhkDatePickerPopup .dp-day.dp-today,
-body.night-mode #cmhkDatePickerPopup .dp-day.dp-today,
-.dark-mode #cmhkDatePickerPopup .dp-day.dp-today {
+body.theme-cyberpunk #jobDatePickerPopup .dp-day.dp-today {
     outline-color: #81c784 !important;
 }
 
 </style>
-<script id="cmhkCustomDatePickerScript">
+<script id="jobCustomDatePickerScript">
 (function(){
- function initCmhkDatePicker(){
-  if(window.__cmhkCustomDatePickerReady)return;
-  window.__cmhkCustomDatePickerReady=true;
-  const popup=document.createElement('div');popup.id='cmhkDatePickerPopup';popup.hidden=true;
+ function initJobDatePicker(){
+  if(window.__jobCustomDatePickerReady)return;
+  window.__jobCustomDatePickerReady=true;
+  const popup=document.createElement('div');popup.id='jobDatePickerPopup';popup.className='job-datepicker-cyberpunk';popup.hidden=true;
   popup.setAttribute('role','dialog');popup.setAttribute('aria-label','選擇日期');
   document.body.appendChild(popup);
   // Prevent navigation clicks from reaching the outside-click closer.
   // render() replaces popup.innerHTML and detaches the clicked arrow.
   popup.addEventListener('click',e=>e.stopPropagation());
-  function syncPickerTheme(){
-   const cls=(document.body.className||'').toLowerCase();
-   const isDark=/(dark|night|black)/.test(cls);
-   popup.classList.toggle('cmhk-datepicker-dark',isDark);
-   document.querySelectorAll('.cmhk-date-trigger').forEach(el=>el.classList.toggle('cmhk-datepicker-dark',isDark));
-  }
-  syncPickerTheme();
-  new MutationObserver(syncPickerTheme).observe(document.body,{attributes:true,attributeFilter:['class','style']});
   let activeInput=null,viewYear=0,viewMonth=0;
   const weekdays=['日','一','二','三','四','五','六'];
   const pad=n=>String(n).padStart(2,'0');
   const iso=(y,m,d)=>`${y}-${pad(m+1)}-${pad(d)}`;
-  function parseISO(v){const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(v||'');return m?{y:+m[1],m:+m[2]-1,d:+m[3]}:null;}
+  function parseISO(v){const m=/^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(v||'');return m?{y:+m[1],m:+m[2]-1,d:+m[3]}:null;}
   function today(){const d=new Date();return {y:d.getFullYear(),m:d.getMonth(),d:d.getDate()};}
   function format(v){const d=parseISO(v);return d?`${pad(d.d)}/${pad(d.m+1)}/${d.y}`:'選擇日期';}
   function close(){popup.hidden=true;activeInput=null;}
@@ -1431,13 +2378,13 @@ body.night-mode #cmhkDatePickerPopup .dp-day.dp-today,
     const b=document.createElement('button');b.type='button';b.className='dp-day';b.textContent=d;
     if(selected&&selected.y===viewYear&&selected.m===viewMonth&&selected.d===d)b.classList.add('dp-selected');
     const t=today();if(t.y===viewYear&&t.m===viewMonth&&t.d===d)b.classList.add('dp-today');
-    b.addEventListener('click',()=>{activeInput.value=iso(viewYear,viewMonth,d);activeInput.dispatchEvent(new Event('input',{bubbles:true}));activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._cmhkDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent=format(activeInput.value);close();});
+    b.addEventListener('click',()=>{activeInput.value=iso(viewYear,viewMonth,d);activeInput.dispatchEvent(new Event('input',{bubbles:true}));activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._jobDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent=format(activeInput.value);close();});
     grid.append(b);
    }
    popup.append(grid);
    const foot=document.createElement('div');foot.className='dp-foot';
-   const clear=document.createElement('button');clear.type='button';clear.textContent='清除';clear.addEventListener('click',()=>{activeInput.value='';activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._cmhkDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent='選擇日期';close();});
-   const now=document.createElement('button');now.type='button';now.textContent='今天';now.addEventListener('click',()=>{const t=today();activeInput.value=iso(t.y,t.m,t.d);activeInput.dispatchEvent(new Event('input',{bubbles:true}));activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._cmhkDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent=format(activeInput.value);close();});
+   const clear=document.createElement('button');clear.type='button';clear.textContent='清除';clear.addEventListener('click',()=>{activeInput.value='';activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._jobDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent='選擇日期';close();});
+   const now=document.createElement('button');now.type='button';now.textContent='今天';now.addEventListener('click',()=>{const t=today();activeInput.value=iso(t.y,t.m,t.d);activeInput.dispatchEvent(new Event('input',{bubbles:true}));activeInput.dispatchEvent(new Event('change',{bubbles:true}));const tr=activeInput._jobDateTrigger;if(tr)tr.querySelector('.dp-date-label').textContent=format(activeInput.value);close();});
    foot.append(clear,now);popup.append(foot);
   }
   function open(input,trigger){
@@ -1447,25 +2394,25 @@ body.night-mode #cmhkDatePickerPopup .dp-day.dp-today,
    popup.style.top=(r.bottom+h+8>window.innerHeight?Math.max(8,r.top-h-8):r.bottom+6)+'px';
   }
   document.querySelectorAll('input[type="date"]').forEach(input=>{
-   if(input.dataset.cmhkPickerBound==='1')return;
-   input.dataset.cmhkPickerBound='1';
-   const trigger=document.createElement('button');trigger.type='button';trigger.className='cmhk-date-trigger';
+   if(input.dataset.jobPickerBound==='1')return;
+   input.dataset.jobPickerBound='1';
+   const trigger=document.createElement('button');trigger.type='button';trigger.className='job-date-trigger job-datepicker-cyberpunk';
    const label=document.createElement('span');label.className='dp-date-label';label.textContent=format(input.value);
    const icon=document.createElement('span');icon.className='dp-calendar-icon';icon.textContent='📅';
-   trigger.append(label,icon);input._cmhkDateTrigger=trigger;input.dataset.requiredDate=input.required?'1':'0';
+   trigger.append(label,icon);input._jobDateTrigger=trigger;input.dataset.requiredDate=input.required?'1':'0';
    input.type='hidden';input.required=false;input.insertAdjacentElement('afterend',trigger);
    trigger.addEventListener('click',()=>open(input,trigger));
   });
-  document.addEventListener('click',e=>{if(!popup.hidden&&!popup.contains(e.target)&&!e.target.closest('.cmhk-date-trigger'))close();});
+  document.addEventListener('click',e=>{if(!popup.hidden&&!popup.contains(e.target)&&!e.target.closest('.job-date-trigger'))close();});
   document.addEventListener('keydown',e=>{if(e.key==='Escape')close();});
   document.querySelectorAll('form').forEach(form=>form.addEventListener('submit',e=>{
-   const empty=[...form.querySelectorAll('input[type="hidden"]')].filter(i=>i._cmhkDateTrigger&&i.dataset.requiredDate==='1'&&!i.value);
-   if(empty.length){e.preventDefault();empty[0]._cmhkDateTrigger.click();}
+   const empty=[...form.querySelectorAll('input[type="hidden"]')].filter(i=>i._jobDateTrigger&&i.dataset.requiredDate==='1'&&!i.value);
+   if(empty.length){e.preventDefault();empty[0]._jobDateTrigger.click();}
   }));
   window.addEventListener('resize',close);window.addEventListener('scroll',close,true);
  }
- if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initCmhkDatePicker,{once:true});
- else initCmhkDatePicker();
+ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initJobDatePicker,{once:true});
+ else initJobDatePicker();
 })();
 </script>
 
@@ -1475,38 +2422,41 @@ body.night-mode #cmhkDatePickerPopup .dp-day.dp-today,
 
 @app.errorhandler(Exception)
 def handle_unexpected_error(exc):
-                                                                                    
+    if isinstance(exc, HTTPException):
+        status = exc.code or 500
+        messages = {
+            400: '請求不正確。', 401: '需要登入。', 403: '請求被拒絕。',
+            404: '找不到頁面。', 405: '不支援呢個請求方法。',
+            413: '請求內容太大。', 429: '請求太頻密，請稍後再試。',
+        }
+        resp = _plain_error(messages.get(status, '請求無法完成。'), status)
+        allow = exc.get_response().headers.get('Allow')
+        if allow:
+            resp.headers['Allow'] = allow
+        return resp
     import traceback
     traceback.print_exc()
-    return (
-        "<!doctype html><html lang=zh-HK><head><meta charset=utf-8>"
-        "<title>CMHK Internal Server Error</title></head>"
-        '<body style="font-family:monospace;background:#111;color:#eee;padding:20px">' 
-        "<h2>CMHK 發生程式錯誤</h2>"
-        f'<pre style="white-space:pre-wrap;color:#ffb4b4">{type(exc).__name__}: {exc}</pre>' 
-        "</body></html>", 500
-    )
+    return _plain_error(f'{WORK_TITLE or "散工"} 發生程式錯誤，請稍後再試。', 500)
+
 
 @app.route("/get_language", methods=["GET"])
 def get_language():
-                                                                                   
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        lang = cfg.get("language", "zh-Hant")
-    except Exception:
-        lang = "zh-Hant"
+    cfg, _present = _read_config()
+    lang = cfg.get("language", "zh-Hant") if cfg else "zh-Hant"
     if lang not in ("zh-Hant", "en", "th"):
         lang = "zh-Hant"
     from flask import jsonify
     return jsonify({"language": lang})
 
+
 @app.route("/", methods=["GET"])
 def index():
     data = load_data()
     mode = request.args.get("mode", "add")
+    if mode not in ("add", "copy", "edit"):
+        mode = "add"
     flash_error = session.pop("flash_error", None)
-    flash_success = session.pop("flash_success", None)
+    session.pop("flash_success", None)
 
     start, end, records_dict, total_h, total_t, work_days = filter_period_records(data)
     previous_start, previous_end, previous_records_dict, previous_total_h, previous_total_t, previous_work_days = filter_period_records(data, "previous")
@@ -1515,6 +2465,8 @@ def index():
     sorted_indexed_data = sorted(indexed_data, key=lambda x: str(x["data"].get("date", "")), reverse=True)
 
     selected_date = request.args.get("selected_date", "").strip()
+    if _strict_date(selected_date) is None:
+        selected_date = ""
     selected_edit_idx = request.args.get("edit_idx", type=int)
     if selected_edit_idx is None and selected_date:
         selected_edit_idx = next((i for i, item in enumerate(data) if item.get("date") == selected_date), None)
@@ -1524,7 +2476,7 @@ def index():
     edit_item = data[selected_edit_idx] if (selected_edit_idx is not None and 0 <= selected_edit_idx < len(data)) else None
 
     months = {}
-    for r in data:
+    for record_index, r in enumerate(data):
         try:
             d = datetime.strptime(str(r.get("date", "")), "%Y-%m-%d").date()
         except (TypeError, ValueError):
@@ -1532,7 +2484,12 @@ def index():
         h, t = calc_record(r)
         key = d.strftime("%Y-%m")
         months.setdefault(key, {"days": {}, "hours": 0, "total_pay": 0})
-        months[key]["days"][d.day] = {"pay": int(t), "note": str(r.get("note", "")).lower().strip(), "hours": h, "index": data.index(r)}
+        day_info = months[key]["days"].get(d.day)
+        if day_info is None:
+            months[key]["days"][d.day] = {"pay": int(t), "note": str(r.get("note", "")).lower().strip(), "hours": h, "index": record_index}
+        else:
+            day_info["pay"] += int(t)
+            day_info["hours"] = _clean_number(round(day_info["hours"] + h, 6))
         months[key]["hours"] += h
 
     all_calendar_months = {}
@@ -1560,7 +2517,7 @@ def index():
             cal.append(current_week)
 
         all_calendar_months[m] = {
-            "hours": months[m]["hours"],
+            "hours": _clean_number(round(months[m]["hours"], 6)),
             "total_pay": total_m,
             "days": months[m]["days"],
             "cal": cal
@@ -1582,23 +2539,13 @@ def index():
             table_data.append({
                 "date": curr.strftime("%m/%d"),
                 "weekday": WEEKDAY_CN[curr.weekday()],
-                "hours": int(h),
+                "hours": _clean_number(round(h, 6)),
                 "pay": f"$ {int(t)}",
                 "note": "🟢 Paid" if note.lower().strip() == "paid" else ("" if note.lower().strip() in ("null", "none") else note)
             })
         curr += timedelta(days=1)
 
-    total_sum = 0
-    if data:
-        df_all = pd.DataFrame(data)
-        for col, default in [("hours", 0), ("rate", 125), ("note", "")]:
-            if col not in df_all.columns:
-                df_all[col] = default
-        df_all["pay"] = df_all.apply(
-            lambda row: 0 if (str(row["note"]).lower().strip() == "off" or float(row["hours"]) * float(row["rate"]) == 0) else int(float(row["hours"]) * float(row["rate"])),
-            axis=1
-        )
-        total_sum = int(df_all["pay"].sum())
+    total_sum = sum(calc_record(r)[1] for r in data)
 
     today_date = date.today()
 
@@ -1628,116 +2575,218 @@ def index():
         table_data=table_data,
         total_sum=total_sum,
         flash_error=flash_error,
-        flash_success=flash_success
+        work_title=WORK_TITLE
     )
-
-@app.route("/set_theme", methods=["POST"])
-def set_theme():
-    theme = request.form.get("theme", "dark-mode")
-    session["theme"] = theme
-    return redirect(request.referrer or url_for("index"))
 
 @app.route("/add", methods=["POST"])
 def add_record():
-    data = load_data()
-    dt = request.form.get("date")
-    note = resolve_note_form(request.form)
+    dt, hours, rate, note, error = _validate_record_fields(request.form)
+    if error:
+        return _plain_error(error, 400)
+    special, special_error = (None, False) if note == 'Off' else resolve_special_work_time(request.form)
+    if special_error:
+        return _plain_error('特別返工時間不正確，請填開始同結束時間（HH:MM，開始不可等於結束）。', 400)
+    with _data_lock():
+        data = load_data()
+        if any(item.get("date") == dt for item in data):
+            return _plain_error(f'新增失敗：日期 {dt} 已經存在，不能重複新增相同日子的記錄！', 400)
+        record = {"date": dt, "hours": hours, "rate": rate, "note": note}
+        if special:
+            record["special_work_time"] = special
+        data.append(record)
+        data.sort(key=lambda x: str(x.get("date", "")))
+        save_data(data)
+    return redirect(url_for("index", mode="add", selected_date=dt))
 
-    if any(item.get("date") == dt for item in data):
-        session["flash_error"] = f"⚠️ 新增失敗：日期 {dt} 已經存在，不能重複新增相同日子的記錄！"
-        return redirect(url_for("index", mode="add"))
-
-    is_off = note.lower() == "off"
-    hours = 0 if is_off else int(request.form.get("hours", DEFAULT_HOURS))
-    rate = 0 if is_off else int(request.form.get("rate", DEFAULT_RATE))
-
-    data.append({"date": dt, "hours": hours, "rate": rate, "note": note})
-    data.sort(key=lambda x: x["date"])
-    save_data(data)
-    return redirect(url_for("index", mode="add"))
 
 @app.route("/copy", methods=["POST"])
 def copy_record():
-    data = load_data()
     source_date = request.form.get("source_date", "").strip()
     target_start = request.form.get("target_start", "").strip()
     target_end = request.form.get("target_end", "").strip() or target_start
-    source = next((item for item in data if item.get("date") == source_date), None)
-    try:
-        start_d = datetime.strptime(target_start, "%Y-%m-%d").date()
-        end_d = datetime.strptime(target_end, "%Y-%m-%d").date()
-        if end_d < start_d:
-            raise ValueError
-    except (ValueError, TypeError):
-        start_d = end_d = None
-
-    if not source:
-        session["flash_error"] = "⚠️ 找不到要複製的原有日期記錄！"
-    elif start_d is None:
-        session["flash_error"] = "⚠️ 請選擇有效的複製日期範圍（結束日期不可早於開始日期）。"
-    else:
-        existing = {item.get("date") for item in data}
-        added = skipped = 0
+    if _stored_date(source_date) is None:
+        return _plain_error('複製原有日期不正確。', 400)
+    start_d = _strict_date(target_start)
+    end_d = _strict_date(target_end)
+    if start_d is None or end_d is None or end_d < start_d:
+        return _plain_error('請選擇有效的複製日期範圍（結束日期不可早於開始日期）。', 400)
+    if (end_d - start_d).days + 1 > 366:
+        return _plain_error('批量複製最多 366 日。', 400)
+    with _data_lock():
+        data = load_data()
+        source = next((item for item in data if item.get("date") == source_date), None)
+        if not source:
+            return _plain_error('找不到要複製的原有日期記錄！', 400)
+        # Lenient: preserve legacy source values exactly (decimal/30h
+        # hours, decimal rate, empty or long note, extra keys). An Off
+        # record keeps its stored hours/rate; calc still counts it 0.
+        source = _salvage_record(source)
+        if source is None:
+            return _plain_error('原有記錄格式無效，無法複製。', 400)
+        special, special_error = resolve_special_work_time(
+            request.form, existing=source, preserve_existing=True)
+        if special_error:
+            action = str(request.form.get("special_work_action", "")).strip().lower()
+            if action in ("", "preserve"):
+                # Invalid legacy special time: copy the record without
+                # it rather than failing the whole copy.
+                special = None
+            else:
+                return _plain_error('特別返工時間不正確，請填開始同結束時間（HH:MM，開始不可等於結束）。', 400)
+        additions = []
         day = start_d
         while day <= end_d:
             target_date = day.isoformat()
-            if target_date in existing:
-                skipped += 1
-            else:
-                data.append({"date": target_date, "hours": source.get("hours", DEFAULT_HOURS), "rate": source.get("rate", DEFAULT_RATE), "note": source.get("note", "")})
-                existing.add(target_date)
-                added += 1
+            copied = dict(source)
+            copied["date"] = target_date
+            copied.pop("special_work_time", None)
+            copied.pop("special_work_start", None)
+            copied.pop("special_work_end", None)
+            if special:
+                copied["special_work_time"] = dict(special)
+            additions.append(copied)
             day += timedelta(days=1)
-        if added:
-            data.sort(key=lambda item: item["date"])
-            save_data(data)
-        session["flash_success"] = f"✅ 批量複製完成：新增 {added} 日，略過已有記錄 {skipped} 日。"
-    return redirect(url_for("index", mode="add"))
+        target_dates = {item["date"] for item in additions}
+        data = [item for item in data if item.get("date") not in target_dates]
+        data.extend(additions)
+        data.sort(key=lambda item: str(item.get("date", "")))
+        save_data(data)
+    return redirect(url_for("index", mode="copy", selected_date=source_date,
+                            target_start=target_start,
+                            target_end=request.form.get("target_end", "").strip()))
+
 
 @app.route("/update", methods=["POST"])
 def update_record():
-    data = load_data()
-    idx = request.form.get("idx", type=int)
-    action = request.form.get("action")
-
-    if idx is not None and 0 <= idx < len(data):
+    idx = _strict_int(request.form.get("idx"), 0, 1000000)
+    action = request.form.get("action", "")
+    original_date = request.form.get("original_date", "").strip()
+    if idx is None or action not in ("update", "delete") or _stored_date(original_date) is None:
+        return _plain_error('記錄參數不正確。', 400)
+    if action == "delete" and request.form.get("confirm_delete") != "1":
+        return _plain_error('刪除需要明確確認。', 400)
+    with _data_lock():
+        data = load_data()
+        if idx >= len(data) or data[idx].get("date") != original_date:
+            return _plain_error('記錄已經變更，請重新整理頁面再試。', 400)
         if action == "delete":
             data.pop(idx)
-        elif action == "update":
-            dt = request.form.get("date")
-            note = resolve_note_form(request.form)
-            is_off = note.lower() == "off"
-            hours = 0 if is_off else int(request.form.get("hours", 0))
-            rate = 0 if is_off else int(request.form.get("rate", 0))
-
-            data[idx] = {"date": dt, "hours": hours, "rate": rate, "note": note}
-            data.sort(key=lambda x: x["date"])
+            save_data(data)
+            return redirect(url_for("index", mode="edit", selected_date=original_date))
+        original = _salvage_record(data[idx]) or {}
+        dt, hours, rate, note, error = _validate_record_fields(
+            request.form,
+            max_hours=max(24, original.get("hours", 0)),
+            max_rate=max(10000, original.get("rate", 0)),
+            allow_legacy_date=original_date)
+        if error:
+            return _plain_error(error, 400)
+        if note == 'Off':
+            special, special_error = None, False
+        elif "special_work_action" not in request.form:
+            # No special-time field submitted at all: keep the original.
+            special, special_error = special_work_time_from_record(original), False
+        else:
+            special, special_error = resolve_special_work_time(request.form)
+        if special_error:
+            return _plain_error('特別返工時間不正確，請填開始同結束時間（HH:MM，開始不可等於結束）。', 400)
+        if dt != original_date and any(i != idx and item.get("date") == dt for i, item in enumerate(data)):
+            return _plain_error(f'修改失敗：日期 {dt} 已經存在，不能重複。', 400)
+        # Preserve any legacy extra keys; special time follows the form.
+        record = dict(original)
+        record.update({"date": dt, "hours": hours, "rate": rate, "note": note})
+        record.pop("special_work_time", None)
+        record.pop("special_work_start", None)
+        record.pop("special_work_end", None)
+        if special:
+            record["special_work_time"] = special
+        data[idx] = record
+        data.sort(key=lambda x: str(x.get("date", "")))
         save_data(data)
+        new_idx = next((i for i, item in enumerate(data) if item.get("date") == dt), idx)
+    return redirect(url_for("index", mode="edit", edit_idx=new_idx, selected_date=dt))
 
-    return redirect(url_for("index", mode="edit", edit_idx=idx if action != "delete" else None))
 
-@app.route("/download/<file_type>")
+def _export_rate_limited():
+    now = time.monotonic()
+    window = 15 * 60
+    key = request.remote_addr or 'unknown'
+    with _EXPORT_LOCK:
+        while _EXPORT_GLOBAL_TIMES and _EXPORT_GLOBAL_TIMES[0] <= now - window:
+            _EXPORT_GLOBAL_TIMES.popleft()
+        times = _EXPORT_TIMES[key]
+        while times and times[0] <= now - window:
+            times.popleft()
+        if len(times) >= 10 or len(_EXPORT_GLOBAL_TIMES) >= 30:
+            return True
+        times.append(now)
+        _EXPORT_GLOBAL_TIMES.append(now)
+        return False
+
+
+def _export_quota_exceeded():
+    try:
+        entries = [entry for entry in os.scandir(PAID_REPORT_DIR) if entry.is_file(follow_symlinks=False)]
+    except FileNotFoundError:
+        return False
+    if len(entries) >= 200:
+        return True
+    total = 0
+    for entry in entries:
+        try:
+            total += entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+        if total >= 200 * 1024 * 1024:
+            return True
+    return False
+
+
+def archive_export(content, filename):
+    _ensure_private_dir(PAID_REPORT_DIR)
+    stem, ext = os.path.splitext(filename)
+    candidate = filename
+    while True:
+        path = os.path.join(PAID_REPORT_DIR, candidate)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            candidate = f"{stem}_{datetime.now():%Y%m%d_%H%M%S_%f}{ext}"
+            continue
+        with os.fdopen(fd, "wb") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        return path
+
+
+@app.route("/download/<file_type>", methods=["POST"])
 def download(file_type):
-    data = load_data()
-    period = request.args.get("period", "current")
+    if file_type not in ("excel", "pdf", "jpg"):
+        return _plain_error('找不到頁面。', 404)
+    period = request.form.get("period", "current")
     if period not in ("current", "previous"):
-        period = "current"
+        return _plain_error('匯出時期不正確。', 400)
+    if _export_rate_limited():
+        return _plain_error('匯出太頻密，請稍後再試。', 429)
+    if _export_quota_exceeded():
+        return _plain_error('匯出檔案已達上限，請先清理舊匯出檔案。', 507)
+    data = load_data()
     start_dl, end_dl, _, _, _, _ = filter_period_records(data, period)
-
     if file_type == "excel":
         file_obj = generate_excel(data, period)
-        return send_file(file_obj, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                         as_attachment=True, download_name=f"pay_{start_dl}_{end_dl}.xlsx")
+        archive_export(file_obj.getvalue(), f"{WORK_ID}_pay_{start_dl}_{end_dl}.xlsx")
     elif file_type == "pdf":
         file_obj = generate_pdf(data, period)
-        return send_file(file_obj, mimetype="application/pdf",
-                         as_attachment=True, download_name=f"salary_{start_dl}_{end_dl}.pdf")
-    elif file_type == "jpg":
+        archive_export(file_obj.getvalue(), f"{WORK_ID}_salary_{start_dl}_{end_dl}.pdf")
+    else:
         file_obj = generate_jpg(data, period)
-        return send_file(file_obj, mimetype="image/jpeg",
-                         as_attachment=True, download_name=f"pay_{start_dl}_{end_dl}.jpg")
+        archive_export(file_obj.getvalue(), f"{WORK_ID}_pay_{start_dl}_{end_dl}.jpg")
+    return redirect(url_for("index", exported=file_type))
 
-    return redirect(url_for("index"))
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8504, debug=True)
+    # SALARY_HOST defaults to 0.0.0.0 (LAN reachable, same as the portal);
+    # set SALARY_HOST=127.0.0.1 to restrict to this machine / a reverse proxy.
+    app.run(host=os.environ.get("SALARY_HOST", "0.0.0.0"), port=8504,
+            debug=False, use_reloader=False)
