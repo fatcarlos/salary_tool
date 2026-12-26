@@ -17,10 +17,10 @@
   "workshop": {
     "portal_title": "散工出糧神器",
     "login_title": "散工出糧神器",
-    "job1_py": "cargo.py",
-    "job1_json": "salary_cargo.json",
-    "job2_py": "cmhk.py",
-    "job2_json": "salary_cmhk.json",
+    "job1_py": "job1.py",
+    "job1_json": "job1.json",
+    "job2_py": "job2.py",
+    "job2_json": "job2.json",
     "job1_url": "",
     "job2_url": ""
   }
